@@ -198,6 +198,36 @@ class TestRules(unittest.TestCase):
             clean_findings = [f for f in report.findings if f.skill_name == "clean-skill"]
             self.assertEqual(clean_findings, [], f"Unexpected false positives on clean-skill: {clean_findings}")
 
+    def test_duplicate_frontmatter_and_sibling_skill_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills = Path(tmp) / "skills"
+            # Duplicate YAML frontmatter block inside body should trigger SL001
+            _write(
+                skills / "dup-fm" / "SKILL.md",
+                "---\nname: dup-fm\ndescription: First valid description that shadows the real one below.\n---\n\n"
+                "---\nname: dup-fm\ndescription: Second shadowed frontmatter block.\n---\n\n"
+                + _body(35),
+            )
+            # Valid sibling skill reference should NOT trigger SL401
+            _write(skills / "content-review" / "references" / "ai-patterns.md", "# Patterns\n")
+            _write(
+                skills / "content-review" / "SKILL.md",
+                "---\nname: content-review\ndescription: Review drafts against editorial checklists and quality gates.\n---\n"
+                + _body(35),
+            )
+            _write(
+                skills / "drafter" / "SKILL.md",
+                "---\nname: drafter\ndescription: Draft technical blog posts and tutorials cleanly from scratch.\n---\n"
+                + _body(35)
+                + "See content-review's `references/ai-patterns.md` for banned phrases.\n",
+            )
+
+            _, report = self._lint_dir(skills)
+            dup_rules = [f.rule_id for f in report.findings if f.skill_name == "dup-fm"]
+            self.assertIn("SL001", dup_rules)
+            drafter_sl401 = [f for f in report.findings if f.skill_name == "drafter" and f.rule_id == "SL401"]
+            self.assertEqual(drafter_sl401, [], f"Unexpected sibling false positive: {drafter_sl401}")
+
 
 if __name__ == "__main__":
     unittest.main()

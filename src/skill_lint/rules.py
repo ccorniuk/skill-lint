@@ -53,6 +53,9 @@ _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _BACKTICK_REL_PATH_RE = re.compile(
     r"`((?:\./)?(?:references|scripts|assets|templates|examples)/[A-Za-z0-9_./-]+)`"
 )
+# Cross-skill possessive prefix immediately before a backticked reference, e.g. `content-review's ` or `resource-capture skill's `
+_SIBLING_OWNER_RE = re.compile(r"([a-z0-9][a-z0-9-]{1,63})(?:\s+skill)?['\u2019]s\s+$", re.IGNORECASE)
+_DUP_FRONTMATTER_RE = re.compile(r"^\s*---[ \t]*\n(?:[^\n]*\n){1,30}?---[ \t]*(?:\n|$)")
 
 # Hardcoded local filesystem path patterns
 _WIN_USER_PATH_RE = re.compile(r"\b[A-Za-z]:\\Users\\([^\\\s\"'`<>|]+)", re.IGNORECASE)
@@ -196,6 +199,25 @@ def _check_frontmatter_and_structure(
             ),
         )
         return
+
+    # SL001: duplicate frontmatter block immediately after the first block
+    dup_fm = _DUP_FRONTMATTER_RE.match(skill.body)
+    if dup_fm and re.search(r"^(?:name|description)\s*:", dup_fm.group(0), re.MULTILINE):
+        _emit(
+            findings,
+            config,
+            Finding(
+                rule_id="SL001",
+                severity="error",
+                message="Duplicate YAML frontmatter block detected at top of body. Hosts only parse the first block and ignore the second.",
+                path=skill.path,
+                line=skill.body_start_line,
+                skill_name=skill.display_name,
+                host=skill.host,
+                suggestion="Remove the stale duplicate frontmatter block so only one canonical YAML header exists.",
+                decision_hint="Make it a check",
+            ),
+        )
 
     # SL002: name field validation
     if not skill.name:
@@ -807,37 +829,46 @@ def _check_portability_and_safety(
 
         for offset, line in enumerate(lines):
             line_no = skill.body_start_line + offset
-            candidates: list[str] = []
+            candidates: list[tuple[str, int]] = []
             for m in _MD_LINK_RE.finditer(line):
-                candidates.append(m.group(1))
+                candidates.append((m.group(1), m.start()))
             for m in _BACKTICK_REL_PATH_RE.finditer(line):
-                candidates.append(m.group(1))
+                candidates.append((m.group(1), m.start()))
 
-            for raw_target in candidates:
+            for raw_target, match_start in candidates:
                 if _is_external_or_template_target(raw_target):
                     continue
                 # Strip anchor `#...` or query `?...`
                 clean_rel = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
                 if not clean_rel or clean_rel in reported_targets:
                     continue
-                resolved = (skill.skill_dir / clean_rel)
-                if not resolved.exists():
-                    reported_targets.add(clean_rel)
-                    _emit(
-                        findings,
-                        config,
-                        Finding(
-                            rule_id="SL401",
-                            severity="error",
-                            message=f"Broken relative reference `{clean_rel}` does not exist under '{skill.skill_dir.name}/'.",
-                            path=skill.path,
-                            line=line_no,
-                            skill_name=skill.display_name,
-                            host=skill.host,
-                            suggestion="Create the referenced file, fix the relative path, or remove the dead reference.",
-                            decision_hint="Make it a check",
-                        ),
-                    )
+                resolved = skill.skill_dir / clean_rel
+                if resolved.exists():
+                    continue
+                # Check sibling-skill possessive reference (e.g. "content-review's `references/ai-patterns.md`")
+                prefix_text = line[:match_start]
+                owner_match = _SIBLING_OWNER_RE.search(prefix_text)
+                if owner_match:
+                    sibling_name = owner_match.group(1)
+                    sibling_target = skill.skill_dir.parent / sibling_name / clean_rel
+                    if sibling_target.exists():
+                        continue
+                reported_targets.add(clean_rel)
+                _emit(
+                    findings,
+                    config,
+                    Finding(
+                        rule_id="SL401",
+                        severity="error",
+                        message=f"Broken relative reference `{clean_rel}` does not exist under '{skill.skill_dir.name}/'.",
+                        path=skill.path,
+                        line=line_no,
+                        skill_name=skill.display_name,
+                        host=skill.host,
+                        suggestion="Create the referenced file, fix the relative path, or remove the dead reference.",
+                        decision_hint="Make it a check",
+                    ),
+                )
 
     # SL402: Hardcoded machine/user paths (skills + workspace instructions)
     for skill in skills:

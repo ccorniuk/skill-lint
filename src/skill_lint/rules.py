@@ -200,6 +200,24 @@ def _check_frontmatter_and_structure(
         )
         return
 
+    # SL001: strict YAML syntax errors inside frontmatter (crashes Go yaml.v3 / PyYAML / js-yaml)
+    for fm_offset, err_msg in skill.yaml_errors:
+        _emit(
+            findings,
+            config,
+            Finding(
+                rule_id="SL001",
+                severity="error",
+                message=f"Strict YAML frontmatter error: {err_msg}",
+                path=skill.path,
+                line=1 + fm_offset,
+                skill_name=skill.display_name,
+                host=skill.host,
+                suggestion="Quote the YAML scalar value (e.g. `'...'`) or switch to a folded block scalar (`>-`).",
+                decision_hint="Make it a check",
+            ),
+        )
+
     # SL001: duplicate frontmatter block immediately after the first block
     dup_fm = _DUP_FRONTMATTER_RE.match(skill.body)
     if dup_fm and re.search(r"^(?:name|description)\s*:", dup_fm.group(0), re.MULTILINE):

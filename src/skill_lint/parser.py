@@ -250,6 +250,171 @@ def parse_simple_yaml(yaml_text: str) -> dict[str, Any]:
     return result
 
 
+def validate_strict_yaml(yaml_text: str) -> list[tuple[int, str]]:
+    """Detect common YAML 1.2 syntax traps that crash strict host parsers (Go yaml.v3 / PyYAML / js-yaml).
+
+    Returns list of `(1-based frontmatter line offset, error_message)`.
+    """
+    errors: list[tuple[int, str]] = []
+    lines = normalize_newlines(yaml_text).split("\n")
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        raw_line = lines[idx]
+        line_no = idx + 1
+        stripped = raw_line.strip()
+
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+
+        # YAML 1.2 forbids tabs for indentation
+        leading_ws = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading_ws:
+            errors.append((line_no, "Tab character used for YAML indentation (use spaces only)."))
+            idx += 1
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent > 0:
+            idx += 1
+            continue
+
+        match = _KEY_VAL_RE.match(raw_line)
+        if not match:
+            errors.append((line_no, f"Invalid top-level YAML line (expected `key: value`): {stripped[:60]}"))
+            idx += 1
+            continue
+
+        key = match.group(1)
+        val_part = match.group(2).strip()
+        idx += 1
+
+        # Block scalar: skip its indented body lines (free-form text is valid inside block scalars)
+        if val_part in (">", ">-", ">+", "|", "|-", "|+"):
+            while idx < total:
+                nxt = lines[idx]
+                if not nxt.strip():
+                    idx += 1
+                    continue
+                if len(nxt) - len(nxt.lstrip(" ")) == 0:
+                    break
+                if "\t" in nxt[: len(nxt) - len(nxt.lstrip(" \t"))]:
+                    errors.append((idx + 1, "Tab character used for YAML indentation inside block scalar."))
+                idx += 1
+            continue
+
+        if not val_part:
+            # Nested list or mapping block
+            while idx < total:
+                nxt = lines[idx]
+                nxt_stripped = nxt.strip()
+                if not nxt_stripped or nxt_stripped.startswith("#"):
+                    idx += 1
+                    continue
+                if len(nxt) - len(nxt.lstrip(" ")) == 0:
+                    break
+                if "\t" in nxt[: len(nxt) - len(nxt.lstrip(" \t"))]:
+                    errors.append((idx + 1, "Tab character used for YAML indentation."))
+                idx += 1
+            continue
+
+        # Quoted scalar checks (verify balanced closing quote on line)
+        if val_part[0] == '"':
+            # Find unescaped closing quote
+            closed = False
+            i = 1
+            while i < len(val_part):
+                if val_part[i] == "\\":
+                    i += 2
+                    continue
+                if val_part[i] == '"':
+                    rest = val_part[i + 1 :].strip()
+                    if not rest or rest.startswith("#"):
+                        closed = True
+                    else:
+                        errors.append(
+                            (line_no, f"Unexpected trailing characters after closing quote in `{key}`: {rest[:40]}")
+                        )
+                        closed = True
+                    break
+                i += 1
+            if not closed:
+                errors.append((line_no, f"Unclosed double-quoted string in `{key}`."))
+            continue
+
+        if val_part[0] == "'":
+            closed = False
+            i = 1
+            while i < len(val_part):
+                if val_part[i] == "'":
+                    if i + 1 < len(val_part) and val_part[i + 1] == "'":
+                        i += 2
+                        continue
+                    rest = val_part[i + 1 :].strip()
+                    if not rest or rest.startswith("#"):
+                        closed = True
+                    else:
+                        errors.append(
+                            (line_no, f"Unexpected trailing characters after closing single quote in `{key}`: {rest[:40]}")
+                        )
+                        closed = True
+                    break
+                i += 1
+            if not closed:
+                errors.append((line_no, f"Unclosed single-quoted string in `{key}`."))
+            continue
+
+        # Strip inline `# comment` preceded by whitespace for unquoted checks
+        unquoted = val_part
+        c_idx = unquoted.find(" #")
+        if c_idx != -1:
+            unquoted = unquoted[:c_idx].rstrip()
+
+        # Unquoted flow sequence/mapping starting with `[` or `{` must close cleanly at end
+        if unquoted.startswith("[") and not unquoted.endswith("]"):
+            errors.append(
+                (
+                    line_no,
+                    f"Unquoted value for `{key}` starts with `[` (YAML flow sequence) followed by trailing text; quote the entire value.",
+                )
+            )
+            continue
+        if unquoted.startswith("{") and not unquoted.endswith("}"):
+            errors.append(
+                (
+                    line_no,
+                    f"Unquoted value for `{key}` starts with `{{` (YAML flow mapping) followed by trailing text; quote the entire value.",
+                )
+            )
+            continue
+
+        # Reserved YAML leading indicators on unquoted scalars
+        if unquoted[0] in ("*", "&", "@", "`", "%"):
+            errors.append(
+                (
+                    line_no,
+                    f"Unquoted value for `{key}` starts with reserved YAML indicator `{unquoted[0]}`; quote the value.",
+                )
+            )
+            continue
+
+        # Unquoted `: ` (colon + space) inside plain scalar causes strict YAML mapping errors
+        if not (unquoted.startswith("[") and unquoted.endswith("]")) and not (
+            unquoted.startswith("{") and unquoted.endswith("}")
+        ):
+            if ": " in unquoted or unquoted.endswith(":"):
+                errors.append(
+                    (
+                        line_no,
+                        f"Unquoted colon (`: `) in `{key}` breaks strict YAML parsers; wrap the value in quotes or use a block scalar (`>-`).",
+                    )
+                )
+
+    return errors
+
+
 def split_frontmatter(raw_text: str) -> tuple[bool, bool, str, str, int]:
     """Split a Markdown file into YAML frontmatter and body.
 
@@ -313,6 +478,7 @@ def parse_skill_file(
     norm = normalize_newlines(raw_text)
     has_fm, fm_closed, fm_raw, body, body_start_line = split_frontmatter(norm)
     fm_dict = parse_simple_yaml(fm_raw) if (has_fm and fm_closed) else {}
+    yaml_errors = validate_strict_yaml(fm_raw) if (has_fm and fm_closed) else []
 
     line_count = len(norm.split("\n")) if norm else 0
     word_count = len(body.split())
@@ -338,6 +504,7 @@ def parse_skill_file(
         content_hash=content_sha256(norm),
         is_system=is_system,
         actual_filename=actual_filename or path.name,
+        yaml_errors=yaml_errors,
     )
 
 

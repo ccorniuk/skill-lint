@@ -228,6 +228,35 @@ class TestRules(unittest.TestCase):
             drafter_sl401 = [f for f in report.findings if f.skill_name == "drafter" and f.rule_id == "SL401"]
             self.assertEqual(drafter_sl401, [], f"Unexpected sibling false positive: {drafter_sl401}")
 
+    def test_strict_yaml_syntax_traps_caught_by_sl001(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills = Path(tmp) / "skills"
+            # Unquoted leading `[` with trailing text (real Antigravity/Go yaml.v3 crash)
+            _write(
+                skills / "bracket-trap" / "SKILL.md",
+                "---\n"
+                "name: bracket-trap\n"
+                "description: Valid description explaining when to run this skill.\n"
+                'argument-hint: [natural language description] e.g. "run check"\n'
+                "---\n" + _body(35),
+            )
+            # Unquoted `: ` inside plain scalar
+            _write(
+                skills / "colon-trap" / "SKILL.md",
+                "---\n"
+                "name: colon-trap\n"
+                "description: Use this skill: it breaks strict YAML when unquoted.\n"
+                "---\n" + _body(35),
+            )
+
+            _, report = self._lint_dir(skills)
+            b_errs = [f for f in report.findings if f.skill_name == "bracket-trap" and f.rule_id == "SL001"]
+            c_errs = [f for f in report.findings if f.skill_name == "colon-trap" and f.rule_id == "SL001"]
+            self.assertEqual(len(b_errs), 1)
+            self.assertEqual(b_errs[0].line, 4)
+            self.assertEqual(len(c_errs), 1)
+            self.assertEqual(c_errs[0].line, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

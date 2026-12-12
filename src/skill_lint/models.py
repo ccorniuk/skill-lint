@@ -47,6 +47,7 @@ class SkillDoc:
     content_hash: str
     is_system: bool = False
     actual_filename: str = "SKILL.md"
+    yaml_errors: list[tuple[int, str]] = field(default_factory=list)
 
     @property
     def name(self) -> str:

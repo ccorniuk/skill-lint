@@ -1,0 +1,16 @@
+{
+  "min_description_chars": 30,
+  "max_description_chars": 1024,
+  "advisory_description_chars": 700,
+  "min_body_words": 25,
+  "max_skill_lines": 500,
+  "max_skill_tokens": 3500,
+  "warn_instruction_tokens": 1500,
+  "error_instruction_tokens": 3500,
+  "warn_always_loaded_tokens": 6000,
+  "overlap_threshold": 0.42,
+  "include_system": false,
+  "strict": false,
+  "ignore_rules": [],
+  "ignore_paths": []
+}

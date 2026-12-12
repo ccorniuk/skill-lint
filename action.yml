@@ -62,9 +62,9 @@ runs:
         data = json.loads(sys.stdin.read())
         s = data["summary"]
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            f.write(f"errors={s[\"errors\"]}\n")
-            f.write(f"warnings={s[\"warnings\"]}\n")
-            f.write(f"score={s[\"health_score\"]}\n")
+            f.write("errors=" + str(s["errors"]) + "\n")
+            f.write("warnings=" + str(s["warnings"]) + "\n")
+            f.write("score=" + str(s["health_score"]) + "\n")
         ' <<< "${JSON_OUT}"
 
         python3 -m skill_lint "${ARGS[@]}" --format "${INPUT_FORMAT}"

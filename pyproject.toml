@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skill-lint"
-version = "0.1.0"
+version = "0.2.0"
 description = "Static linter and harness auditor for AI agent skills (SKILL.md, CLAUDE.md, AGENTS.md, GEMINI.md) across Antigravity, Claude Code, and Codex."
 readme = "README.md"
 license = { text = "MIT" }

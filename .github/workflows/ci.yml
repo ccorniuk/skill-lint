@@ -27,5 +27,9 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Dogfood skill-lint on this repo
-        run: skill-lint . --strict
+      - name: Dogfood skill-lint composite GitHub Action
+        uses: ./
+        with:
+          path: "."
+          strict: "true"
+          min-score: "100"

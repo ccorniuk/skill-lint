@@ -8,6 +8,8 @@
   "warn_instruction_tokens": 1500,
   "error_instruction_tokens": 3500,
   "warn_always_loaded_tokens": 6000,
+  "max_mcp_servers_per_host": 8,
+  "min_score": null,
   "overlap_threshold": 0.42,
   "include_system": false,
   "strict": false,

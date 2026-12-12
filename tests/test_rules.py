@@ -257,6 +257,28 @@ class TestRules(unittest.TestCase):
             self.assertEqual(len(c_errs), 1)
             self.assertEqual(c_errs[0].line, 3)
 
+    def test_mcp_config_credential_and_bloat_rules_sl501_sl502(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # 3 MCP servers (above custom threshold of 2) + 1 hardcoded secret + 1 safe ${ENV_VAR}
+            mcp_payload = {
+                "mcpServers": {
+                    "github": {"command": "npx", "env": {"GITHUB_TOKEN": "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}},
+                    "notion": {"command": "npx", "env": {"NOTION_API_KEY": "${NOTION_API_KEY}"}},
+                    "slack": {"command": "npx", "env": {"SLACK_BOT_SECRET": "super_secret_literal_value_12345"}},
+                }
+            }
+            (repo / ".mcp.json").write_text(json.dumps(mcp_payload), encoding="utf-8")
+
+            cfg = LintConfig(max_mcp_servers_per_host=2)
+            rule_ids, report = self._lint_dir(repo, cfg)
+            self.assertEqual(report.mcp_server_count, 3)
+            self.assertEqual(rule_ids.count("SL501"), 2)  # github + slack only; notion ${VAR} ignored!
+            self.assertIn("SL502", rule_ids)
+            self.assertLess(report.health_score, 80)
+
 
 if __name__ == "__main__":
     unittest.main()

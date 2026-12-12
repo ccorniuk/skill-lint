@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from skill_lint.config import LintConfig
-from skill_lint.models import InstructionDoc, MisnamedSkillDir, SkillDoc
+from skill_lint.models import InstructionDoc, McpConfigDoc, MisnamedSkillDir, SkillDoc
 from skill_lint.parser import parse_instruction_file, parse_skill_file
 
 SKIP_DIR_NAMES: set[str] = {
@@ -66,6 +67,7 @@ class DiscoveryResult:
     skills: list[SkillDoc] = field(default_factory=list)
     instructions: list[InstructionDoc] = field(default_factory=list)
     misnamed_dirs: list[MisnamedSkillDir] = field(default_factory=list)
+    mcp_configs: list[McpConfigDoc] = field(default_factory=list)
 
 
 def get_home_skill_roots(home: Path | None = None) -> list[tuple[Path, str]]:
@@ -90,6 +92,56 @@ def get_home_instruction_files(home: Path | None = None) -> list[tuple[Path, str
         (base / ".gemini" / "config" / "GEMINI.md", "antigravity"),
         (base / ".gemini" / "GEMINI.md", "antigravity"),
     ]
+
+
+def get_home_mcp_configs(home: Path | None = None) -> list[tuple[Path, str]]:
+    """Return standard user-level MCP server configuration files."""
+    base = home or Path.home()
+    return [
+        (base / ".claude" / ".mcp.json", "claude"),
+        (base / ".claude.json", "claude"),
+        (base / ".codex" / "mcp.json", "codex"),
+        (base / ".gemini" / "antigravity" / "mcp_config.json", "antigravity"),
+        (base / ".gemini" / "settings.json", "antigravity"),
+        (base / ".cursor" / "mcp.json", "cursor"),
+    ]
+
+
+def parse_mcp_config_file(path: Path, host: str, scope: str) -> McpConfigDoc | None:
+    """Parse an MCP JSON config file; returns None if a shared settings file has no MCP block."""
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    typed_scope = "global" if scope == "global" else "workspace"
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        # Only report parse errors on dedicated MCP files (not generic settings files)
+        if "mcp" in path.name.lower():
+            return McpConfigDoc(
+                path=path,
+                host=host,
+                scope=typed_scope,
+                raw_text=raw_text,
+                servers={},
+                parse_error=f"Invalid JSON: {exc}",
+            )
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = data.get("servers") if "mcp" in path.name.lower() else None
+    if not isinstance(servers, dict):
+        if "mcp" in path.name.lower():
+            return McpConfigDoc(path=path, host=host, scope=typed_scope, raw_text=raw_text, servers={})
+        return None
+
+    return McpConfigDoc(path=path, host=host, scope=typed_scope, raw_text=raw_text, servers=servers)
 
 
 def _actual_entry_name(file_path: Path) -> str:
@@ -259,6 +311,7 @@ def discover(
     result = DiscoveryResult()
     seen_skills: set[Path] = set()
     seen_instructions: set[Path] = set()
+    seen_mcp: set[Path] = set()
 
     if scan_all:
         for skill_root, host in get_home_skill_roots(home):
@@ -280,6 +333,15 @@ def discover(
                     seen_instructions.add(resolved)
                     result.scanned_roots.append(str(inst_file))
                     result.instructions.append(parse_instruction_file(inst_file, host, "global"))
+
+        for mcp_file, host in get_home_mcp_configs(home):
+            if mcp_file.is_file() and not config.is_ignored_path(mcp_file):
+                resolved = mcp_file.resolve()
+                if resolved not in seen_mcp:
+                    doc = parse_mcp_config_file(mcp_file, host, "global")
+                    if doc is not None:
+                        seen_mcp.add(resolved)
+                        result.mcp_configs.append(doc)
 
     for raw_path in paths:
         target = raw_path.expanduser()
@@ -333,6 +395,17 @@ def discover(
                 if resolved not in seen_instructions:
                     seen_instructions.add(resolved)
                     result.instructions.append(parse_instruction_file(candidate, fhost, "workspace"))
+
+        # Pick up workspace-level MCP server configs (.mcp.json, mcp.json, .vscode/mcp.json)
+        for rel_mcp in (".mcp.json", "mcp.json", ".vscode/mcp.json"):
+            mcp_cand = target / rel_mcp
+            if mcp_cand.is_file() and not config.is_ignored_path(mcp_cand):
+                resolved = mcp_cand.resolve()
+                if resolved not in seen_mcp:
+                    doc = parse_mcp_config_file(mcp_cand, "workspace", "workspace")
+                    if doc is not None:
+                        seen_mcp.add(resolved)
+                        result.mcp_configs.append(doc)
 
         # Check known workspace skill subdirectories first (so we detect misnamed folders cleanly)
         found_known_subdir = False

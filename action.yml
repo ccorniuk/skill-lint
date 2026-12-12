@@ -1,0 +1,70 @@
+name: "skill-lint"
+description: "Static linter and read-only harness auditor for AI agent skills (SKILL.md, CLAUDE.md, AGENTS.md, GEMINI.md, .mcp.json)."
+author: "Cameron Corniuk"
+
+inputs:
+  path:
+    description: "Path(s) to scan (defaults to repository root)."
+    required: false
+    default: "."
+  strict:
+    description: "Fail on warnings as well as errors ('true' or 'false')."
+    required: false
+    default: "false"
+  ignore:
+    description: "Comma-separated rule IDs to ignore (e.g. 'SL403')."
+    required: false
+    default: ""
+  min-score:
+    description: "Minimum required harness health score (0-100). Leave empty to disable."
+    required: false
+    default: ""
+  format:
+    description: "Output format: terminal, markdown, or json."
+    required: false
+    default: "terminal"
+
+outputs:
+  errors:
+    description: "Number of lint errors."
+    value: ${{ steps.run.outputs.errors }}
+  warnings:
+    description: "Number of lint warnings."
+    value: ${{ steps.run.outputs.warnings }}
+  score:
+    description: "Harness health score (0-100)."
+    value: ${{ steps.run.outputs.score }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run skill-lint
+      id: run
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_FORMAT: ${{ inputs.format }}
+      run: |
+        export PYTHONPATH="${ACTION_PATH}/src:${PYTHONPATH:-}"
+        ARGS=("${INPUT_PATH}" "--no-color")
+        if [ "${INPUT_STRICT}" = "true" ]; then ARGS+=("--strict"); fi
+        if [ -n "${INPUT_IGNORE}" ]; then ARGS+=("--ignore" "${INPUT_IGNORE}"); fi
+        if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
+
+        # Capture structured metrics for action outputs
+        JSON_OUT=$(python3 -m skill_lint "${INPUT_PATH}" --format json ${INPUT_IGNORE:+--ignore "$INPUT_IGNORE"} || true)
+        python3 -c '
+        import json, os, sys
+        data = json.loads(sys.stdin.read())
+        s = data["summary"]
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"errors={s[\"errors\"]}\n")
+            f.write(f"warnings={s[\"warnings\"]}\n")
+            f.write(f"score={s[\"health_score\"]}\n")
+        ' <<< "${JSON_OUT}"
+
+        python3 -m skill_lint "${ARGS[@]}" --format "${INPUT_FORMAT}"

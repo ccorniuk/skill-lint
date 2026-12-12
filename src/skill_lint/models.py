@@ -88,6 +88,18 @@ class MisnamedSkillDir:
 
 
 @dataclass
+class McpConfigDoc:
+    """Discovered MCP server configuration file (.mcp.json, mcp_config.json, etc.)."""
+
+    path: Path
+    host: str
+    scope: Literal["global", "workspace"]
+    raw_text: str
+    servers: dict[str, Any] = field(default_factory=dict)
+    parse_error: str | None = None
+
+
+@dataclass
 class Finding:
     """A single lint diagnostic."""
 
@@ -155,6 +167,9 @@ class AuditReport:
     always_loaded_tokens: int
     skill_metadata_tokens: int
     instruction_tokens: int
+    mcp_configs: list[McpConfigDoc] = field(default_factory=list)
+    mcp_server_count: int = 0
+    health_score: int = 100
 
     @property
     def error_count(self) -> int:
@@ -174,7 +189,10 @@ class AuditReport:
                 "scanned_roots": self.scanned_roots,
                 "skills_count": len(self.skills),
                 "instructions_count": len(self.instructions),
+                "mcp_configs_count": len(self.mcp_configs),
+                "mcp_servers_count": self.mcp_server_count,
                 "misnamed_dirs_count": len(self.misnamed_dirs),
+                "health_score": self.health_score,
                 "errors": self.error_count,
                 "warnings": self.warning_count,
                 "info": self.info_count,

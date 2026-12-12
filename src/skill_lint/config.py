@@ -29,6 +29,13 @@ class LintConfig:
     # Combined always-loaded harness budget (skill metadata + instruction files)
     warn_always_loaded_tokens: int = 6000
 
+    # MCP server config limits
+    max_mcp_servers_per_host: int = 8
+    est_tokens_per_mcp_server: int = 350
+
+    # Optional minimum health score gate (0-100; None disables)
+    min_score: int | None = None
+
     # Competing trigger overlap threshold (0.0 - 1.0)
     overlap_threshold: float = 0.42
 
@@ -79,6 +86,9 @@ class LintConfig:
             "warn_instruction_tokens",
             "error_instruction_tokens",
             "warn_always_loaded_tokens",
+            "max_mcp_servers_per_host",
+            "est_tokens_per_mcp_server",
+            "min_score",
             "min_duplicate_rule_words",
         }
         float_fields = {"overlap_threshold"}

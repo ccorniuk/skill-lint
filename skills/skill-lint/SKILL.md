@@ -1,10 +1,11 @@
 ---
 name: skill-lint
 description: >-
-  Audit and lint AI agent skills (SKILL.md) and always-loaded instruction files
-  (CLAUDE.md, AGENTS.md, GEMINI.md) across Antigravity, Claude Code, and Codex.
-  Use when checking for skill drift, competing triggers, bloated context budgets,
-  misnamed skill files, broken relative references, or hardcoded local paths.
+  Audit and lint AI agent skills (SKILL.md), always-loaded instruction files
+  (CLAUDE.md, AGENTS.md, GEMINI.md), and MCP server configs (.mcp.json) across
+  Antigravity, Claude Code, and Codex. Use when checking for skill drift,
+  competing triggers, bloated context budgets, misnamed skill files, broken
+  relative references, hardcoded paths, or MCP credential leaks.
 ---
 
 # Skill Lint — Read-Only AI Harness Auditor
@@ -33,14 +34,14 @@ Run deterministic static checks against a repository or a user's full multi-host
      ```bash
      skill-lint --all --diff-drift --format markdown --output harness-audit.md
      ```
-   - Strict CI check on a repository's skills:
+   - Strict CI check with health score gate on a repository:
      ```bash
-     skill-lint . --strict
+     skill-lint . --strict --min-score 85
      ```
 
 3. **Triage findings with the user:**
-   - Fix `ERROR` items first: broken/misnamed `SKILL.md` (`SL007`), schema errors (`SL001`–`SL004`), drifted duplicates (`SL201`), broken local links (`SL401`), or leaked tokens (`SL404`).
-   - Review `WARNING` items next: oversized always-loaded budgets (`SL101`–`SL103`), identical multi-host copies (`SL202`), competing triggers (`SL301`), and hardcoded user paths (`SL402`).
+   - Fix `ERROR` items first: broken/misnamed `SKILL.md` (`SL007`), strict YAML/schema errors (`SL001`–`SL004`), drifted duplicates (`SL201`), broken local links (`SL401`), leaked tokens (`SL404`), or hardcoded MCP credentials (`SL501`).
+   - Review `WARNING` items next: oversized always-loaded budgets (`SL101`–`SL103`), identical multi-host copies (`SL202`), competing triggers (`SL301`), hardcoded user paths (`SL402`), and excessive MCP server counts (`SL502`).
 
 ## Proof of Done
 

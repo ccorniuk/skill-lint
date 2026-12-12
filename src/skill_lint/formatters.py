@@ -37,12 +37,16 @@ def format_terminal(report: AuditReport, *, no_color: bool = False) -> str:
     host_summary = ", ".join(f"{h}: {c}" for h, c in sorted(host_counts.items())) or "none"
     lines.append(f"Skills scanned      : {len(report.skills)} ({host_summary})")
     lines.append(f"Instruction files   : {len(report.instructions)}")
+    if report.mcp_configs:
+        lines.append(f"MCP configs/servers : {len(report.mcp_configs)} file(s), {report.mcp_server_count} server(s)")
     if report.misnamed_dirs:
         lines.append(f"Misnamed skill dirs : {len(report.misnamed_dirs)}")
     lines.append(
         f"Always-loaded budget: ~{report.always_loaded_tokens:,} est. tokens "
         f"(descriptions: ~{report.skill_metadata_tokens:,} + instructions: ~{report.instruction_tokens:,})"
     )
+    score_color = "1;32" if report.health_score >= 85 else ("1;33" if report.health_score >= 60 else "1;31")
+    lines.append(f"Harness health score: {_paint(f'{report.health_score}/100', score_color, color)}")
     lines.append("-" * 68)
 
     if not report.findings:
@@ -113,7 +117,9 @@ def format_markdown(report: AuditReport) -> str:
     lines.append("| :--- | :--- |")
     lines.append(f"| Skills discovered | {len(report.skills)} |")
     lines.append(f"| Always-loaded instruction files | {len(report.instructions)} |")
+    lines.append(f"| MCP configs / servers | {len(report.mcp_configs)} file(s), {report.mcp_server_count} server(s) |")
     lines.append(f"| Misnamed / unreadable skill folders | {len(report.misnamed_dirs)} |")
+    lines.append(f"| Harness health score | **{report.health_score} / 100** |")
     lines.append(
         f"| Always-loaded context overhead | **~{report.always_loaded_tokens:,} est. tokens** "
         f"(descriptions: ~{report.skill_metadata_tokens:,} + instructions: ~{report.instruction_tokens:,}) |"

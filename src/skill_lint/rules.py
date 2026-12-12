@@ -17,6 +17,7 @@ from skill_lint.models import (
     DriftGroup,
     Finding,
     InstructionDoc,
+    McpConfigDoc,
     MisnamedSkillDir,
     OverlapPair,
     RuleMeta,
@@ -43,6 +44,8 @@ RULE_CATALOG: dict[str, RuleMeta] = {
     "SL402": RuleMeta("SL402", "warning", "portability", "Hardcoded local machine or user filesystem path", "One home"),
     "SL403": RuleMeta("SL403", "info", "portability", "Host-specific tool or hook referenced in skill", "Keep (host-specific)"),
     "SL404": RuleMeta("SL404", "error", "safety", "Potential hardcoded secret or API token literal", "Retire"),
+    "SL501": RuleMeta("SL501", "error", "mcp", "Malformed MCP config or hardcoded credential in MCP env/headers", "Retire"),
+    "SL502": RuleMeta("SL502", "warning", "mcp", "High MCP server count adding heavy always-loaded tool schema overhead", "Load later"),
 }
 
 _VALID_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -104,6 +107,7 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _SECRET_PLACEHOLDER_HINTS = ("xxxx", "example", "placeholder", "your_", "redacted", "dummy", "test_key", "fake")
+_SENSITIVE_MCP_KEY_RE = re.compile(r"(?:TOKEN|SECRET|API_?KEY|PASSWORD|PASSWD|AUTH|BEARER|CREDENTIAL)", re.IGNORECASE)
 
 # Generic boilerplate stopwords excluded from competing-trigger similarity
 _STOPWORDS: set[str] = {
@@ -1014,8 +1018,103 @@ def _scan_hardcoded_paths(
         )
 
 
+def _check_mcp_configs(
+    mcp_configs: list[McpConfigDoc],
+    config: LintConfig,
+    findings: list[Finding],
+) -> int:
+    """Audit discovered MCP configs for parse errors, hardcoded env secrets (SL501), and server bloat (SL502)."""
+    servers_by_host: dict[str, set[str]] = defaultdict(set)
+
+    for doc in mcp_configs:
+        if doc.parse_error:
+            _emit(
+                findings,
+                config,
+                Finding(
+                    rule_id="SL501",
+                    severity="error",
+                    message=f"Failed to parse MCP config '{doc.path.name}': {doc.parse_error}",
+                    path=doc.path,
+                    line=1,
+                    host=doc.host,
+                    suggestion="Fix the JSON syntax so your host can load MCP servers cleanly.",
+                    decision_hint="Make it a check",
+                ),
+            )
+            continue
+
+        for srv_name, srv_cfg in doc.servers.items():
+            servers_by_host[doc.host].add(srv_name)
+            if not isinstance(srv_cfg, dict):
+                continue
+
+            # Check env and headers dicts for hardcoded credentials
+            for section_key in ("env", "headers"):
+                mapping = srv_cfg.get(section_key)
+                if not isinstance(mapping, dict):
+                    continue
+                for k, v in mapping.items():
+                    if not isinstance(v, str):
+                        continue
+                    val = v.strip()
+                    if not val:
+                        continue
+                    # Ignore env-var interpolation placeholders (`${VAR}`, `$VAR`, `<...>`, `YOUR_...`)
+                    if val.startswith(("$", "${", "<", "{", "%")) or any(
+                        h in val.lower() for h in _SECRET_PLACEHOLDER_HINTS
+                    ):
+                        continue
+                    is_known_token = any(pat.search(val) for _, pat in _SECRET_PATTERNS)
+                    is_sensitive_literal = bool(_SENSITIVE_MCP_KEY_RE.search(str(k)) and len(val) >= 12)
+                    if is_known_token or is_sensitive_literal:
+                        _emit(
+                            findings,
+                            config,
+                            Finding(
+                                rule_id="SL501",
+                                severity="error",
+                                message=f"Hardcoded credential in MCP server '{srv_name}' ({section_key}.{k}).",
+                                path=doc.path,
+                                host=doc.host,
+                                suggestion="Replace literal secret with an environment variable reference (e.g. `${" + str(k).upper() + "}`) or OS keychain.",
+                                decision_hint="Retire",
+                            ),
+                        )
+
+    # SL502: Too many always-loaded MCP servers on one host
+    for host, names in sorted(servers_by_host.items()):
+        if len(names) > config.max_mcp_servers_per_host:
+            est_tok = len(names) * config.est_tokens_per_mcp_server
+            _emit(
+                findings,
+                config,
+                Finding(
+                    rule_id="SL502",
+                    severity="warning",
+                    message=(
+                        f"Host '{host}' has {len(names)} configured MCP servers (~{est_tok:,} est. tool-schema tokens; "
+                        f"threshold {config.max_mcp_servers_per_host})."
+                    ),
+                    host=host,
+                    suggestion="Disable unused MCP servers or move project-specific servers to local `.mcp.json` configs.",
+                    decision_hint="Load later",
+                ),
+            )
+
+    return sum(len(s) for s in servers_by_host.values())
+
+
+def compute_health_score(findings: list[Finding]) -> int:
+    """Compute a 0-100 deterministic harness health score."""
+    err_c = sum(1 for f in findings if f.severity == "error")
+    warn_c = sum(1 for f in findings if f.severity == "warning")
+    info_c = sum(1 for f in findings if f.severity == "info")
+    return max(0, min(100, 100 - (err_c * 15) - (warn_c * 4) - info_c))
+
+
 def run_lint(discovery: DiscoveryResult, config: LintConfig) -> AuditReport:
-    """Execute all lint rules against discovered skills and instructions."""
+    """Execute all lint rules against discovered skills, instructions, and MCP configs."""
     findings: list[Finding] = []
 
     _check_misnamed_dirs(discovery.misnamed_dirs, config, findings)
@@ -1032,6 +1131,7 @@ def run_lint(discovery: DiscoveryResult, config: LintConfig) -> AuditReport:
     overlaps = _check_competing_triggers(discovery.skills, config, findings)
     _check_repeated_rules(discovery.skills, discovery.instructions, config, findings)
     _check_portability_and_safety(discovery.skills, discovery.instructions, config, findings)
+    mcp_server_count = _check_mcp_configs(discovery.mcp_configs, config, findings)
 
     findings.sort(
         key=lambda f: (
@@ -1041,6 +1141,8 @@ def run_lint(discovery: DiscoveryResult, config: LintConfig) -> AuditReport:
             f.line or 0,
         )
     )
+
+    health_score = compute_health_score(findings)
 
     return AuditReport(
         scanned_roots=discovery.scanned_roots,
@@ -1053,6 +1155,9 @@ def run_lint(discovery: DiscoveryResult, config: LintConfig) -> AuditReport:
         always_loaded_tokens=total_always,
         skill_metadata_tokens=skill_meta_tok,
         instruction_tokens=inst_tok,
+        mcp_configs=discovery.mcp_configs,
+        mcp_server_count=mcp_server_count,
+        health_score=health_score,
     )
 
 

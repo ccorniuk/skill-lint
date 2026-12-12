@@ -133,6 +133,8 @@ Then ask your agent: *"Audit my local AI skills with `skill-lint` and give me a 
 | `SL402` | `WARN` | Portability | Hardcoded local user or drive path (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`, `E:\...`) |
 | `SL403` | `INFO` | Portability | Host-specific tools or hooks (`SessionStart`, `PreToolUse`, `TodoWrite`, `invoke_subagent`, `mcp__*`) |
 | `SL404` | `ERROR` | Safety | Potential hardcoded API key, token, or private key block |
+| `SL501` | `ERROR` | MCP | Malformed `.mcp.json` / MCP config or hardcoded credential inside MCP `env`/`headers` |
+| `SL502` | `WARN` | MCP | High MCP server count on a host (`> 8` default), adding always-loaded tool-schema overhead |
 
 ### Markdown Harness Audit Register
 
@@ -168,13 +170,24 @@ See [`.skill-lint.json.example`](./.skill-lint.json.example) for all options.
 
 ## GitHub Actions CI
 
-Add a check to any repository that ships agent skills:
+Use the built-in composite GitHub Action directly (no `pip install` needed):
+
+```yaml
+- name: Lint agent skills and MCP configs
+  uses: ccorniuk/skill-lint@v0.2.0
+  with:
+    path: "."
+    strict: "true"
+    min-score: "85"
+```
+
+Or run via CLI:
 
 ```yaml
 - name: Lint agent skills
   run: |
     pip install git+https://github.com/ccorniuk/skill-lint.git
-    skill-lint . --strict
+    skill-lint . --strict --min-score 85
 ```
 
 ---

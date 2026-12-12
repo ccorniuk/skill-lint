@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit with non-zero status on warnings as well as errors (useful in CI).",
     )
     parser.add_argument(
+        "--min-score",
+        type=int,
+        default=None,
+        help="Fail with exit code 1 if harness health score (0-100) falls below this threshold.",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI colors in terminal output.",
@@ -135,6 +141,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.diff_drift = True
     if args.strict:
         config.strict = True
+    if args.min_score is not None:
+        if not 0 <= args.min_score <= 100:
+            print("skill-lint: error: --min-score must be between 0 and 100", file=sys.stderr)
+            return 2
+        config.min_score = args.min_score
     if args.overlap_threshold is not None:
         if not 0.0 <= args.overlap_threshold <= 1.0:
             print("skill-lint: error: --overlap-threshold must be between 0.0 and 1.0", file=sys.stderr)
@@ -171,5 +182,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if report.error_count > 0:
         return 1
     if config.strict and report.warning_count > 0:
+        return 1
+    if config.min_score is not None and report.health_score < config.min_score:
         return 1
     return 0

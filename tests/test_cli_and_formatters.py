@@ -64,6 +64,12 @@ class TestCLIAndFormatters(unittest.TestCase):
                 code_ignored = main([str(root), "--strict", "--ignore", "SL005", "--no-color"])
             self.assertEqual(code_ignored, 0)
 
+            # With --min-score 99 (warning drops score to 96) -> fails with exit 1!
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                code_score = main([str(root), "--min-score", "99", "--no-color"])
+            self.assertEqual(code_score, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

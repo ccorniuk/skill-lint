@@ -615,6 +615,7 @@ def parse_skill_file(
     is_system: bool = False,
     actual_filename: str | None = None,
     resolved_path: Path | None = None,
+    scan_root: Path | None = None,
 ) -> SkillDoc:
     """Read and parse a SKILL.md file into a SkillDoc."""
     raw_text = path.read_text(encoding="utf-8", errors="replace")
@@ -650,6 +651,7 @@ def parse_skill_file(
         actual_filename=actual_filename or path.name,
         yaml_errors=yaml_errors,
         resolved_path=res_path,
+        scan_root=scan_root,
     )
 
 

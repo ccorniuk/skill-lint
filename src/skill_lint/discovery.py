@@ -274,6 +274,7 @@ def _scan_skills_tree(
                 is_system=is_system,
                 actual_filename=fname,
                 resolved_path=resolved,
+                scan_root=root,
             )
             result.skills.append(doc)
 
@@ -420,6 +421,7 @@ def discover(
                             is_system=is_system,
                             actual_filename=actual_name,
                             resolved_path=resolved,
+                            scan_root=target.parent,
                         )
                     )
             elif _is_mcp_config_filename(actual_name):

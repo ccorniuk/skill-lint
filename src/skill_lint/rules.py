@@ -126,6 +126,24 @@ _LOCALE_TAG_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+# Standalone ancestor locale tags (step 3): excludes full language names,
+# English-abbreviation-colliding 2-letter codes (id, no, it, hi, ro, in, ar),
+# and arbitrary 2-letter suffixes like `ko-fi` by restricting region subtags.
+_LOCALE_STANDALONE_TAG_RE = re.compile(
+    r"^(?:"
+    r"zh(?:[-_](?:cn|tw|hans|hant|hk|sg|chs|cht))?"
+    r"|cn|jp|kr"
+    r"|en(?:[-_](?:us|gb|uk|au|ca))?"
+    r"|ja(?:[-_]jp)?"
+    r"|ko(?:[-_]kr)?"
+    r"|es(?:[-_](?:es|mx|la|ar|419|us|co|cl|pe))?"
+    r"|fr(?:[-_](?:fr|ca|be|ch))?"
+    r"|de(?:[-_](?:de|at|ch))?"
+    r"|pt(?:[-_](?:br|pt))?"
+    r"|ru|nl|pl|vi|th|tr|uk|sv|da|fi|nb|nn|cs|he|hu"
+    r")$",
+    re.IGNORECASE,
+)
 # Localized filename pattern: SKILL.zh.md, SKILL_ja.md, SKILL-zh-CN.md, SKILL.chinese.md
 _LOCALIZED_SKILL_FILE_RE = re.compile(r"^skill[._-]([a-z0-9]+(?:[-_][a-z0-9]{2,4})?)\.md$", re.IGNORECASE)
 # Prefixed/suffixed directory names using ONLY unambiguous locale tokens
@@ -148,14 +166,16 @@ _LOCALE_PREFIX_RE = re.compile(
 )
 
 # Non-Latin script detectors for content-level language detection (ordered specifically)
-_HIRAGANA_KATAKANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HIRAGANA_KATAKANA_RE = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_UKRAINIAN_CHAR_RE = re.compile(r"[іїєґІЇЄҐ]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
 _HEBREW_RE = re.compile(r"[\u0590-\u05ff]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 _THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
+_NON_LATIN_LANGS: frozenset[str] = frozenset({"ja", "ko", "zh", "ru", "uk", "ar", "he", "hi", "th"})
 
 _LATIN_WORD_RE = re.compile(r"[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF]+")
 _EN_FUNCTION_WORDS: frozenset[str] = frozenset({
@@ -170,7 +190,7 @@ _EN_FUNCTION_WORDS: frozenset[str] = frozenset({
 # Distinctive Latin-script function words per language (avoiding English words like `in`, `is`, `it`, `no`, `a`, `or`, `on`, `die`, `to`, `do`)
 _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
     "es": frozenset({
-        "el", "los", "las", "del", "una", "unos", "unas", "con", "sin", "pero", "porque",
+        "el", "los", "las", "una", "unos", "unas", "con", "sin", "pero", "porque",
         "cuando", "donde", "está", "están", "puede", "pueden", "debe", "deben", "siempre",
         "nunca", "también", "más", "este", "esta", "estos", "estas", "ese", "esa", "para",
         "por", "como", "usar", "usando", "utiliza", "utilizar", "herramienta", "archivo",
@@ -178,7 +198,7 @@ _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
         "verificar", "crear", "antes", "después", "sobre", "entre", "hasta", "desde",
         "todos", "todas", "cada", "cualquier", "hacer", "buscar", "mostrar", "aquí",
         "muy", "sólo", "cómo", "qué", "cuándo", "dónde", "código", "ejemplo", "pasos",
-        "proyecto", "informe", "informes", "guardar", "escribir", "leer", "usa", "y",
+        "proyecto", "informe", "informes", "guardar", "escribir", "leer", "y",
     }),
     "fr": frozenset({
         "les", "des", "une", "dans", "pour", "avec", "sans", "mais", "parce", "quand",
@@ -196,7 +216,7 @@ _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
         "für", "mit", "auf", "von", "zu", "zum", "zur", "sind", "wird", "werden", "kann",
         "können", "oder", "aber", "wenn", "dass", "diese", "dieser", "dieses", "diesen",
         "über", "auch", "nach", "bei", "aus", "wie", "noch", "nur", "muss", "müssen",
-        "soll", "sollte", "durch", "ohne", "um", "vor", "unter", "zwischen", "dem", "den",
+        "soll", "sollte", "durch", "ohne", "vor", "unter", "zwischen", "dem",
         "des", "sie", "ihre", "ihren", "erstellen", "verwenden", "nutzen", "prüfen",
         "datei", "dateien", "benutzer", "anweisung", "anweisungen", "ausführen", "bitte",
         "fähigkeit", "beispiel", "schritte", "projekt", "bericht", "berichte", "speichern",
@@ -216,20 +236,20 @@ _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
     }),
     "it": frozenset({
         "gli", "delle", "degli", "della", "dello", "nella", "nello", "negli", "nelle",
-        "sulla", "sullo", "sugli", "sulle", "che", "chi", "con", "senza", "per", "perché",
+        "sulla", "sullo", "sugli", "sulle", "che", "chi", "con", "senza", "perché",
         "quando", "dove", "sono", "può", "possono", "deve", "devono", "sempre", "mai",
         "anche", "più", "questo", "questa", "questi", "queste", "quello", "quella",
-        "come", "cosa", "quale", "tutti", "tutte", "ogni", "fare", "usare", "usa",
-        "utilizza", "utilizzare", "strumento", "strumenti", "file", "utente", "utenti",
+        "cosa", "quale", "tutti", "tutte", "ogni", "fare", "usare",
+        "utilizza", "utilizzare", "strumento", "strumenti", "utente", "utenti",
         "istruzioni", "abilità", "eseguire", "verificare", "creare", "prima", "dopo",
-        "sopra", "sotto", "tra", "fra", "fino", "molto", "solo", "qui", "esempio",
+        "sopra", "sotto", "tra", "fra", "fino", "molto", "qui", "esempio",
         "passi", "progetto", "salvare", "scrivere", "leggere", "cercare", "mostrare",
-        "una", "uno", "non", "del", "dai", "dal", "dalla", "nella", "alla", "alle",
+        "una", "uno", "dai", "dal", "dalla", "alla", "alle",
     }),
     "nl": frozenset({
         "het", "een", "van", "dat", "met", "voor", "niet", "zijn", "wordt", "worden",
-        "aan", "door", "over", "onder", "tussen", "zonder", "maar", "omdat", "wanneer",
-        "waar", "hoe", "wat", "wie", "deze", "dit", "die", "ook", "nog", "wel", "al",
+        "aan", "onder", "tussen", "zonder", "maar", "omdat", "wanneer",
+        "waar", "hoe", "wat", "wie", "deze", "dit", "ook", "nog", "wel",
         "altijd", "nooit", "alle", "elke", "ieder", "moet", "moeten", "kan", "kunnen",
         "gebruik", "gebruiken", "gebruikt", "gebruiker", "gebruikers", "bestand",
         "bestanden", "maken", "controleren", "uitvoeren", "schrijven", "lezen", "zoeken",
@@ -238,7 +258,7 @@ _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
     }),
     "pl": frozenset({
         "jest", "są", "nie", "się", "oraz", "lub", "ale", "czy", "gdy", "kiedy", "gdzie",
-        "jak", "jaki", "jaka", "jakie", "ten", "ta", "te", "tego", "tej", "tym", "tych",
+        "jak", "jaki", "jaka", "jakie", "ta", "te", "tego", "tej", "tym", "tych",
         "dla", "bez", "przez", "przed", "przy", "pod", "nad", "między", "zawsze", "nigdy",
         "może", "można", "musi", "należy", "trzeba", "tylko", "bardzo", "wszystkie",
         "każdy", "użyj", "używaj", "użytkownik", "użytkownika", "plik", "pliku", "pliki",
@@ -247,21 +267,21 @@ _LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
         "które", "których", "ponieważ", "aby", "żeby", "jestem", "będzie", "będą",
     }),
     "tr": frozenset({
-        "ve", "ile", "için", "bir", "bu", "şu", "olan", "olarak", "daha", "çok", "en",
+        "ve", "ile", "için", "bir", "bu", "şu", "olan", "olarak", "daha", "çok",
         "gibi", "kadar", "sonra", "önce", "veya", "ya", "ama", "fakat", "ancak", "çünkü",
-        "eğer", "nasıl", "neden", "nerede", "ne", "zaman", "her", "tüm", "bazı", "hiç",
+        "eğer", "nasıl", "neden", "nerede", "zaman", "tüm", "bazı", "hiç",
         "kullan", "kullanarak", "kullanıcı", "kullanıcılar", "dosya", "dosyalar", "dosyası",
         "oluştur", "kontrol", "çalıştır", "kaydet", "yaz", "oku", "ara", "göster",
-        "gerekir", "olmalı", "her zaman", "asla", "örnek", "adımlar", "talimatlar",
-        "proje", "rapor", "araç", "araçlar", "yap", "yapın", "değil", "var", "yok",
+        "gerekir", "olmalı", "asla", "örnek", "adımlar", "talimatlar",
+        "proje", "rapor", "araç", "araçlar", "yap", "yapın", "değil", "yok",
         "üzerinde", "altında", "arasında", "kısaca", "lütfen", "işlem", "işlemi",
     }),
     "vi": frozenset({
         "và", "của", "cho", "với", "trong", "này", "đó", "các", "những", "một", "được",
         "không", "là", "có", "khi", "nếu", "để", "từ", "đến", "trên", "dưới", "giữa",
         "trước", "sau", "nhưng", "hoặc", "vì", "nên", "như", "rất", "luôn", "chỉ",
-        "cũng", "phải", "nên", "cần", "dùng", "sử", "dụng", "tạo", "kiểm", "tra", "chạy",
-        "lưu", "viết", "đọc", "tìm", "hiển", "thị", "tệp", "người", "dùng", "hướng",
+        "cũng", "phải", "cần", "dùng", "sử", "dụng", "tạo", "kiểm", "tra", "chạy",
+        "lưu", "viết", "đọc", "tìm", "hiển", "thị", "tệp", "người", "hướng",
         "dẫn", "ví", "dụ", "bước", "dự", "án", "báo", "cáo", "công", "cụ", "kỹ", "năng",
         "theo", "qua", "bằng", "mỗi", "mọi", "tất", "cả", "đã", "đang", "sẽ", "về",
     }),
@@ -759,34 +779,62 @@ def _normalize_locale_code(raw: str) -> str:
     return _LOCALE_CODE_ALIASES.get(primary, primary)
 
 
-def _detect_locale_tag(path: Path, skill_name: str = "") -> str:
+def _relative_skill_path(path: Path, scan_root: Path | None) -> Path:
+    """Return path relative to scan_root when available so outer dirs never contaminate."""
+    if scan_root is None:
+        return path
+    try:
+        return path.relative_to(scan_root)
+    except ValueError:
+        try:
+            return path.resolve().relative_to(scan_root.resolve())
+        except (ValueError, OSError):
+            return path
+
+
+def _normalize_english_locale(locale_tag: str) -> str:
+    """Collapse empty, 'en', and 'en-*' / 'en_*' locale tags to canonical 'en'."""
+    t = locale_tag.strip().lower().replace("_", "-")
+    if not t or t == "en" or t.startswith("en-"):
+        return "en"
+    return t
+
+
+def _detect_locale_tag(path: Path, skill_name: str = "", *, scan_root: Path | None = None) -> str:
     """Return normalized locale tag if the skill lives under a translation/locale path or filename."""
-    # 1. Localized filename (e.g. SKILL.zh.md, SKILL_ja.md, SKILL-zh-CN.md)
-    fname_match = _LOCALIZED_SKILL_FILE_RE.match(path.name)
+    rel_path = _relative_skill_path(path, scan_root)
+
+    # 1. Localized filename (e.g. SKILL.zh.md, SKILL_ja.md, SKILL-zh-CN.md, SKILL.french.md)
+    fname_match = _LOCALIZED_SKILL_FILE_RE.match(rel_path.name)
     if fname_match:
         tag = fname_match.group(1)
         if _LOCALE_TAG_RE.match(tag):
             return _normalize_locale_code(tag)
 
-    parts = [p.lower() for p in path.parts[:-1]]  # exclude filename (SKILL.md)
+    parts = [p.lower() for p in rel_path.parts[:-1]]  # exclude filename (SKILL.md)
     name_low = skill_name.lower()
 
     # 2. Locale container directories (locales/, i18n/, translations/, lang/, l10n/, locale/)
+    # Save outer container as fallback instead of returning immediately so nested explicit tags win.
+    fallback = ""
     for idx, part in enumerate(parts):
         if part in _LOCALE_CONTAINER_DIRS:
             if idx + 1 < len(parts) and parts[idx + 1] != name_low and _LOCALE_TAG_RE.match(parts[idx + 1]):
                 return _normalize_locale_code(parts[idx + 1])
-            return part
+            fallback = fallback or part
 
-    # 3. Standalone locale directory segment (skip if equal to skill_name itself)
+    # 3. Standalone unambiguous locale directory segment (skip skill_name; no full names or colliding codes)
     for part in reversed(parts):
         if part == name_low:
             continue
-        if _LOCALE_TAG_RE.match(part):
+        if _LOCALE_STANDALONE_TAG_RE.match(part):
             return _normalize_locale_code(part)
 
-    # 4. Prefixed/suffixed unambiguous locale directory names (e.g. skills-zh, cn-skills, my-skill.ja)
-    for part in reversed(parts):
+    # 4. Prefixed/suffixed unambiguous locale directory names on ancestor folders only
+    # (skip skill's immediate parent folder parts[-1] and skip part == skill_name).
+    for part in reversed(parts[:-1]):
+        if part == name_low:
+            continue
         suf_m = _LOCALE_SUFFIX_RE.search(part)
         if suf_m:
             return _normalize_locale_code(suf_m.group(1))
@@ -794,39 +842,43 @@ def _detect_locale_tag(path: Path, skill_name: str = "") -> str:
         if pre_m:
             return _normalize_locale_code(pre_m.group(1))
 
-    return ""
+    return fallback
 
 
-def _detect_content_language(skill: SkillDoc) -> str:
-    """Detect non-English language from skill description + leading body text."""
-    text = f"{skill.description}\n{skill.body[:3000]}"
+def _analyze_content_language(skill: SkillDoc) -> tuple[str, int, bool, frozenset[str]]:
+    """Return (lang, hit_count, is_non_latin, token_set) after stripping fenced code blocks."""
+    clean_body = strip_fenced_code_blocks_preserve_lines(skill.body)
+    text = f"{skill.description}\n{clean_body[:3000]}"
     if not text.strip():
-        return "en"
+        return "en", 0, False, frozenset()
 
     # Fast-path non-Latin scripts only when non-ASCII characters exist
     if not text.isascii():
         if len(_HIRAGANA_KATAKANA_RE.findall(text)) >= 5:
-            return "ja"
+            return "ja", 5, True, frozenset()
         if len(_HANGUL_RE.findall(text)) >= 5:
-            return "ko"
+            return "ko", 5, True, frozenset()
         if len(_CJK_IDEOGRAPH_RE.findall(text)) >= 8:
-            return "zh"
+            return "zh", 8, True, frozenset()
         if len(_CYRILLIC_RE.findall(text)) >= 10:
-            return "ru"
-        if len(_ARABIC_RE.findall(text)) >= 10:
-            return "ar"
+            if _UKRAINIAN_CHAR_RE.search(text):
+                return "uk", 10, True, frozenset()
+            return "ru", 10, True, frozenset()
+        if sum(1 for ch in _ARABIC_RE.findall(text) if ch.isalpha()) >= 10:
+            return "ar", 10, True, frozenset()
         if len(_HEBREW_RE.findall(text)) >= 10:
-            return "he"
+            return "he", 10, True, frozenset()
         if len(_DEVANAGARI_RE.findall(text)) >= 10:
-            return "hi"
+            return "hi", 10, True, frozenset()
         if len(_THAI_RE.findall(text)) >= 10:
-            return "th"
+            return "th", 10, True, frozenset()
 
     # Latin-script function-word scoring vs English
     tokens = _LATIN_WORD_RE.findall(text.lower())
     if not tokens:
-        return "en"
+        return "en", 0, False, frozenset()
 
+    token_set = frozenset(tokens)
     en_hits = 0
     for tok in tokens:
         if tok in _EN_FUNCTION_WORDS:
@@ -847,9 +899,24 @@ def _detect_content_language(skill: SkillDoc) -> str:
         elif hits > second_hits:
             second_hits = hits
 
-    if best_hits >= 4 and best_hits > en_hits and best_hits >= 2 * second_hits:
-        return best_lang
-    return "en"
+    if best_hits >= max(5, 2 * en_hits) and best_hits >= 2 * second_hits:
+        return best_lang, best_hits, False, token_set
+    return "en", en_hits, False, token_set
+
+
+def _detect_content_language(skill: SkillDoc) -> str:
+    """Detect non-English language from skill description + leading body text."""
+    lang, _, _, _ = _analyze_content_language(skill)
+    return lang
+
+
+def _token_jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a and not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    return inter / len(a | b)
 
 
 def _check_drift_and_duplicates(
@@ -858,15 +925,34 @@ def _check_drift_and_duplicates(
     findings: list[Finding],
 ) -> list[DriftGroup]:
     by_name: dict[tuple[str, str], list[SkillDoc]] = defaultdict(list)
+    untagged_by_name: dict[str, list[SkillDoc]] = defaultdict(list)
     for skill in skills:
         disp = skill.display_name
-        locale_tag = _detect_locale_tag(skill.path, disp)
-        if not locale_tag:
-            locale_tag = _detect_content_language(skill)
-        if not locale_tag or locale_tag == "en" or locale_tag.startswith("en-"):
-            locale_tag = "en"
-        key = (disp.lower(), locale_tag)
-        by_name[key].append(skill)
+        dlow = disp.lower()
+        path_tag = _detect_locale_tag(skill.path, disp, scan_root=skill.scan_root)
+        if path_tag:
+            key = (dlow, _normalize_english_locale(path_tag))
+            by_name[key].append(skill)
+        else:
+            untagged_by_name[dlow].append(skill)
+
+    # For path-untagged groups, only split a copy out of "en" when it is a genuine translation:
+    # non-Latin script OR (Latin-script foreign lang with hits >= 6 AND Jaccard < 0.15 vs every "en" copy).
+    for dlow, bucket in untagged_by_name.items():
+        analyzed = [(skill, *_analyze_content_language(skill)) for skill in bucket]
+        en_token_sets = [toks for _, lang, _, _, toks in analyzed if lang == "en"]
+        for skill, lang, hits, is_non_latin, toks in analyzed:
+            if lang != "en":
+                if is_non_latin or lang in _NON_LATIN_LANGS:
+                    by_name[(dlow, lang)].append(skill)
+                    continue
+                if hits >= 6 and (
+                    not en_token_sets
+                    or max(_token_jaccard(toks, en_toks) for en_toks in en_token_sets) < 0.15
+                ):
+                    by_name[(dlow, lang)].append(skill)
+                    continue
+            by_name[(dlow, "en")].append(skill)
 
     groups: list[DriftGroup] = []
     for key in sorted(by_name):
@@ -1059,6 +1145,7 @@ def _check_competing_triggers(
     # min(sum(w * max_term_weight[tid]), ||suffix||_2) < threshold.
     # Probing ALL terms of doc i against the rare-prefix postings guarantees 0 missed pairs.
     threshold = config.overlap_threshold
+    eps = 1e-12
     postings: list[list[tuple[int, float]]] = [[] for _ in range(vocab_size)]
     suffix_vecs: list[tuple[tuple[int, float], ...]] = []
     suffix_ubs: list[float] = []
@@ -1090,7 +1177,7 @@ def _check_competing_triggers(
             uni_i = unigram_ids[i]
             len_uni_i = len(uni_i)
             for j, acc_val in acc.items():
-                if acc_val + suffix_ubs[j] < threshold:
+                if acc_val + suffix_ubs[j] < threshold - eps:
                     continue
                 name_b = name_lows[j]
                 if name_a == name_b:
@@ -1100,7 +1187,7 @@ def _check_competing_triggers(
                     iw = va.get(stid)
                     if iw is not None:
                         score += iw * sw
-                if score < threshold:
+                if score < threshold - eps:
                     continue
                 pair_key = (name_a, name_b) if name_a < name_b else (name_b, name_a)
                 prev = best_by_name_pair.get(pair_key)
@@ -1114,7 +1201,7 @@ def _check_competing_triggers(
                     shared_uni = [tid for tid in uni_j if tid in va]
                 if len(shared_uni) < 3:
                     continue
-                shared_uni.sort(key=lambda tid: -(va[tid] + vb[tid]))
+                shared_uni.sort(key=lambda tid: (-(va[tid] + vb[tid]), id_to_term[tid]))
                 top_terms = [id_to_term[tid] for tid in shared_uni[:8]]
                 sa = eligible[i]
                 sb = eligible[j]
@@ -1140,7 +1227,7 @@ def _check_competing_triggers(
             cand_sq = rem_sq + w * w
             cand_l2 = sqrt(cand_sq)
             cand_ub = cand_max if cand_max <= cand_l2 else cand_l2
-            if cand_ub < threshold:
+            if cand_ub < threshold - eps:
                 rem_max = cand_max
                 rem_sq = cand_sq
                 rem_ub = cand_ub

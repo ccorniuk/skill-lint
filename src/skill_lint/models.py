@@ -49,6 +49,7 @@ class SkillDoc:
     actual_filename: str = "SKILL.md"
     yaml_errors: list[tuple[int, str]] = field(default_factory=list)
     resolved_path: Path | None = None
+    scan_root: Path | None = None
 
     @property
     def name(self) -> str:

@@ -1188,6 +1188,183 @@ class TestRules(unittest.TestCase):
         _check_drift_and_duplicates([en_path_tagged, de_high_jaccard], LintConfig(), f_jac)
         self.assertEqual(len([f for f in f_jac if f.rule_id == "SL201"]), 1)
 
+    def test_round4_symlink_locale_root_relative_target_short_circuit_and_choonpu_only(self) -> None:
+        import os
+        from unittest import mock
+        from skill_lint.models import SkillDoc
+        from skill_lint.rules import (
+            _check_drift_and_duplicates,
+            _detect_content_language,
+            _relative_skill_path,
+            _token_jaccard,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Symlinked locale scan_root preserves `fr/` prefix when resolving target
+            real_fr = base / "translations" / "french"
+            example_skill = _write(
+                real_fr / "example" / "SKILL.md",
+                "---\nname: example\ndescription: Test skill for symlink locale root.\n---\n" + _body(35),
+            )
+            link_fr = base / "skills" / "fr"
+            link_fr.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(real_fr, link_fr, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                rel = _relative_skill_path(example_skill.resolve(), link_fr)
+                self.assertEqual(rel.parts[:2], ("fr", "example"))
+
+            # 2. Bare single-component relative target (`skill-lint SKILL.md` inside skills/fr) keeps scan_root
+            fr_bare = _write(
+                base / "proj" / "skills" / "fr" / "SKILL.md",
+                "---\nname: bare\ndescription: Single-component relative target test.\n---\n" + _body(35),
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(fr_bare.parent)
+                disc = discover([Path("SKILL.md")], scan_all=False, config=LintConfig())
+                self.assertEqual(len(disc.skills), 1)
+                self.assertIsNotNone(disc.skills[0].scan_root)
+                self.assertEqual(_relative_skill_path(disc.skills[0].path, disc.skills[0].scan_root).parts[0], "fr")
+            finally:
+                os.chdir(old_cwd)
+
+            # 2b. Relative path through a symlinked skill directory preserves dir name lexically
+            ext_demo = base / "ext" / "demo"
+            _write(
+                ext_demo / "SKILL.md",
+                "---\nname: demo\ndescription: External symlinked demo skill.\n---\n" + _body(35),
+            )
+            sym_skills = base / "sym_skills"
+            sym_skills.mkdir(parents=True, exist_ok=True)
+            sym_demo = sym_skills / "demo"
+            try:
+                os.symlink(ext_demo, sym_demo, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                old_cwd = Path.cwd()
+                try:
+                    os.chdir(sym_skills)
+                    rel_sym = _relative_skill_path(Path("demo/SKILL.md"), sym_skills)
+                    self.assertEqual(rel_sym.parts, ("demo", "SKILL.md"))
+                finally:
+                    os.chdir(old_cwd)
+
+            # 2c. Symlink loop RuntimeError on Python 3.9-3.12 is caught safely
+            with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+                outside = base / "outside" / "SKILL.md"
+                self.assertEqual(_relative_skill_path(outside, sym_skills), outside)
+
+            # 2d. `..` after a symlink uses resolved path so `fr/link/../example` keeps real `en/` locale
+            demo_root = base / "dotdot_demo"
+            en_sub = demo_root / "en" / "sub"
+            en_sub.mkdir(parents=True, exist_ok=True)
+            en_example = _write(
+                demo_root / "en" / "example" / "SKILL.md",
+                "---\nname: example\ndescription: Dotdot through symlink test.\n---\n" + _body(35),
+            )
+            fr_dir = demo_root / "fr"
+            fr_dir.mkdir(parents=True, exist_ok=True)
+            fr_link = fr_dir / "link"
+            try:
+                os.symlink(en_sub, fr_link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                dotdot_target = fr_link / ".." / "example" / "SKILL.md"
+                disc_dd = discover([dotdot_target], scan_all=False, config=LintConfig())
+                self.assertEqual(len(disc_dd.skills), 1)
+                self.assertEqual(
+                    _relative_skill_path(disc_dd.skills[0].path, disc_dd.skills[0].scan_root).parts[0],
+                    "en",
+                )
+                self.assertEqual(disc_dd.skills[0].resolved_path, en_example.resolve())
+
+            # 2e. `..` before a symlinked locale dir (`../work/fr/example/SKILL.md`) preserves `fr/`
+            work_dir = base / "r7_work"
+            shared_cat = base / "r7_shared" / "catalog"
+            _write(
+                shared_cat / "example" / "SKILL.md",
+                "---\nname: example\ndescription: Dotdot before symlink test.\n---\n" + _body(35),
+            )
+            work_dir.mkdir(parents=True, exist_ok=True)
+            work_fr = work_dir / "fr"
+            try:
+                os.symlink(shared_cat, work_fr, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                old_cwd = Path.cwd()
+                try:
+                    os.chdir(work_dir)
+                    disc_r7 = discover([Path("../r7_work/fr/example/SKILL.md")], scan_all=False, config=LintConfig())
+                    self.assertEqual(len(disc_r7.skills), 1)
+                    self.assertEqual(
+                        _relative_skill_path(disc_r7.skills[0].path, disc_r7.skills[0].scan_root).parts[0],
+                        "fr",
+                    )
+                finally:
+                    os.chdir(old_cwd)
+
+        # 3. Pure choonpu (U+30FC) divider line must NOT trigger Japanese
+        sep_doc = SkillDoc(
+            path=Path("/a/demo/SKILL.md"),
+            skill_dir=Path("/a/demo"),
+            host="workspace",
+            raw_text="Divider\n" + "\u30fc" * 10,
+            has_frontmatter=True,
+            frontmatter_closed=True,
+            frontmatter={"name": "demo", "description": "Divider test"},
+            frontmatter_raw="",
+            body="\u30fc" * 10,
+            body_start_line=5,
+            line_count=10,
+            word_count=5,
+            est_tokens=10,
+            frontmatter_est_tokens=5,
+            content_hash="sep1",
+        )
+        self.assertEqual(_detect_content_language(sep_doc), "en")
+
+        # 4. all() short-circuits on first high-Jaccard English match
+        def _fake_doc(idx: int, path_prefix: str) -> SkillDoc:
+            return SkillDoc(
+                path=Path(f"/{path_prefix}/demo-{idx}/SKILL.md"),
+                skill_dir=Path(f"/{path_prefix}/demo-{idx}"),
+                host="workspace",
+                raw_text=f"body-{idx}",
+                has_frontmatter=True,
+                frontmatter_closed=True,
+                frontmatter={"name": "demo", "description": "shared"},
+                frontmatter_raw="",
+                body="shared",
+                body_start_line=5,
+                line_count=10,
+                word_count=5,
+                est_tokens=10,
+                frontmatter_est_tokens=5,
+                content_hash=f"h-{path_prefix}-{idx}",
+            )
+
+        en_docs = [_fake_doc(i, "en") for i in range(20)]
+        cand_docs = [_fake_doc(i, "other") for i in range(10)]
+        shared_toks = frozenset({"shared"})
+
+        def _fake_analyze(s: SkillDoc):
+            if "/en/" in s.path.as_posix():
+                return ("en", 5, False, shared_toks)
+            return ("fr", 5, False, shared_toks)
+
+        with mock.patch("skill_lint.rules._analyze_content_language", side_effect=_fake_analyze), \
+             mock.patch("skill_lint.rules._token_jaccard", wraps=_token_jaccard) as jac_spy:
+            findings: list = []
+            _check_drift_and_duplicates(en_docs + cand_docs, LintConfig(), findings)
+            self.assertEqual(jac_spy.call_count, 10)  # 1 per candidate, not 10 * 20 = 200
+
 
 if __name__ == "__main__":
     unittest.main()

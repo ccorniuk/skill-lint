@@ -414,6 +414,19 @@ def discover(
                 if resolved not in seen_skills:
                     seen_skills.add(resolved)
                     host, is_system = _infer_host(target, "workspace")
+                    _parts = target.parts
+                    if ".." in _parts:
+                        _last_dd = len(_parts) - 1 - _parts[::-1].index("..")
+                        _prefix = Path(*_parts[: _last_dd + 1])
+                        _rest = _parts[_last_dd + 1 :]
+                        try:
+                            _res_prefix = _prefix.resolve()
+                            _abs_target = _res_prefix.joinpath(*_rest) if _rest else _res_prefix
+                        except (OSError, RuntimeError):
+                            _abs_target = Path(os.path.abspath(target))
+                    else:
+                        _abs_target = Path(os.path.abspath(target))
+                    _skill_dir = _abs_target.parent
                     result.skills.append(
                         parse_skill_file(
                             target,
@@ -421,7 +434,7 @@ def discover(
                             is_system=is_system,
                             actual_filename=actual_name,
                             resolved_path=resolved,
-                            scan_root=None if target.parent.parent == target.parent else target.parent.parent,
+                            scan_root=None if _skill_dir.parent == _skill_dir else _skill_dir.parent,
                         )
                     )
             elif _is_mcp_config_filename(actual_name):

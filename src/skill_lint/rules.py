@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -785,25 +786,42 @@ def _normalize_locale_code(raw: str) -> str:
     return _LOCALE_CODE_ALIASES.get(primary, primary)
 
 
+def _normalize_path_preserving_trailing_symlinks(path: Path) -> Path:
+    parts = path.parts
+    if ".." not in parts:
+        return Path(os.path.abspath(path))
+    last_dotdot = len(parts) - 1 - parts[::-1].index("..")
+    prefix = Path(*parts[: last_dotdot + 1])
+    rest = parts[last_dotdot + 1 :]
+    try:
+        resolved_prefix = prefix.resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(path))
+    return resolved_prefix.joinpath(*rest) if rest else resolved_prefix
+
+
 def _relative_skill_path(path: Path, scan_root: Path | None) -> Path:
     """Return path relative to scan_root when available so outer dirs never contaminate."""
     if scan_root is None:
         return path
-    root_name_low = scan_root.name.lower()
+    abs_root = _normalize_path_preserving_trailing_symlinks(scan_root)
+    abs_path = _normalize_path_preserving_trailing_symlinks(path)
+    root_name_low = abs_root.name.lower()
     if root_name_low and (
         _LOCALE_TAG_RE.fullmatch(root_name_low) or root_name_low in _LOCALE_CONTAINER_DIRS
     ):
-        base = scan_root.parent
+        base = abs_root.parent
         if base.name.lower() in _LOCALE_CONTAINER_DIRS:
             base = base.parent
     else:
-        base = scan_root
+        base = abs_root
+    prefix = abs_root.relative_to(base)
     try:
-        return path.relative_to(base)
+        return prefix / abs_path.relative_to(abs_root)
     except ValueError:
         try:
-            return path.resolve().relative_to(base.resolve())
-        except (ValueError, OSError):
+            return prefix / path.resolve().relative_to(scan_root.resolve())
+        except (ValueError, OSError, RuntimeError):
             return path
 
 
@@ -869,7 +887,8 @@ def _analyze_content_language(skill: SkillDoc) -> tuple[str, int, bool, frozense
 
     # Fast-path non-Latin scripts only when non-ASCII characters exist
     if not text.isascii():
-        if len(_HIRAGANA_KATAKANA_RE.findall(text)) >= 5:
+        kana_hits = _HIRAGANA_KATAKANA_RE.findall(text)
+        if len(kana_hits) >= 5 and any(ch != "\u30fc" for ch in kana_hits):
             return "ja", 5, True, frozenset()
         if len(_HANGUL_RE.findall(text)) >= 5:
             return "ko", 5, True, frozenset()
@@ -963,9 +982,9 @@ def _check_drift_and_duplicates(
                 if is_non_latin or lang in _NON_LATIN_LANGS:
                     by_name[(dlow, lang)].append(skill)
                     continue
-                if hits >= 5 and (
-                    not en_token_sets
-                    or max(_token_jaccard(toks, en_toks) for en_toks in en_token_sets) < 0.15
+                if hits >= 5 and all(
+                    _token_jaccard(toks, en_toks) < 0.15
+                    for en_toks in en_token_sets
                 ):
                     by_name[(dlow, lang)].append(skill)
                     continue

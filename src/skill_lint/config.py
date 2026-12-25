@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,11 +61,15 @@ class LintConfig:
             default_file = search_dir / ".skill-lint.json"
             if default_file.is_file():
                 candidate = default_file
-        if candidate is None or not candidate.is_file():
+        if candidate is None:
+            return cfg
+        if not candidate.is_file():
+            if config_path is not None:
+                raise ValueError(f"Config file not found: {candidate}")
             return cfg
 
         try:
-            raw = json.loads(candidate.read_text(encoding="utf-8"))
+            raw = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Failed to parse config file {candidate}: {exc}") from exc
 
@@ -113,4 +118,12 @@ class LintConfig:
         if not self.ignore_paths:
             return False
         norm = path.as_posix().lower()
-        return any(pat.replace("\\", "/").lower() in norm for pat in self.ignore_paths)
+        name = path.name.lower()
+        for raw_pat in self.ignore_paths:
+            pat = raw_pat.replace("\\", "/").lower()
+            if any(ch in pat for ch in ("*", "?", "[")):
+                if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(norm, f"*/{pat}") or fnmatch.fnmatch(name, pat):
+                    return True
+            elif pat in norm:
+                return True
+        return False

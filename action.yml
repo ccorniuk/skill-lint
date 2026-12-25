@@ -49,22 +49,66 @@ runs:
         INPUT_MIN_SCORE: ${{ inputs.min-score }}
         INPUT_FORMAT: ${{ inputs.format }}
       run: |
-        export PYTHONPATH="${ACTION_PATH}/src:${PYTHONPATH:-}"
-        ARGS=("${INPUT_PATH}" "--no-color")
-        if [ "${INPUT_STRICT}" = "true" ]; then ARGS+=("--strict"); fi
-        if [ -n "${INPUT_IGNORE}" ]; then ARGS+=("--ignore" "${INPUT_IGNORE}"); fi
-        if [ -n "${INPUT_MIN_SCORE}" ]; then ARGS+=("--min-score" "${INPUT_MIN_SCORE}"); fi
+        PY=$(command -v python3 || command -v python)
+        if [ -z "${PY}" ]; then
+          echo "skill-lint: error: python3/python not found in PATH" >&2
+          exit 2
+        fi
+        "${PY}" - <<'PYEOF'
+        import json, os, shlex, subprocess, sys
 
-        # Capture structured metrics for action outputs
-        JSON_OUT=$(python3 -m skill_lint "${INPUT_PATH}" --format json ${INPUT_IGNORE:+--ignore "$INPUT_IGNORE"} || true)
-        python3 -c '
-        import json, os, sys
-        data = json.loads(sys.stdin.read())
-        s = data["summary"]
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            f.write("errors=" + str(s["errors"]) + "\n")
-            f.write("warnings=" + str(s["warnings"]) + "\n")
-            f.write("score=" + str(s["health_score"]) + "\n")
-        ' <<< "${JSON_OUT}"
+        action_src = os.path.join(os.environ["ACTION_PATH"], "src")
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{action_src}{os.pathsep}{existing_pp}" if existing_pp else action_src
 
-        python3 -m skill_lint "${ARGS[@]}" --format "${INPUT_FORMAT}"
+        raw_path = os.environ.get("INPUT_PATH", ".").strip() or "."
+        paths = shlex.split(raw_path, posix=(os.name != "nt")) or ["."]
+        # Normalize quoted paths on Windows where shlex posix=False keeps quotes
+        if os.name == "nt":
+            paths = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p for p in paths]
+
+        ignore = os.environ.get("INPUT_IGNORE", "").strip()
+        strict = os.environ.get("INPUT_STRICT", "false").strip().lower() == "true"
+        min_score = os.environ.get("INPUT_MIN_SCORE", "").strip()
+        fmt = os.environ.get("INPUT_FORMAT", "terminal").strip() or "terminal"
+
+        # Capture structured metrics for action outputs (guard exit code 2 / non-JSON output)
+        json_cmd = [sys.executable, "-m", "skill_lint", *paths, "--format", "json"]
+        if ignore:
+            json_cmd.extend(["--ignore", ignore])
+        json_proc = subprocess.run(json_cmd, env=env, capture_output=True, text=True)
+
+        errors = ""
+        warnings = ""
+        score = ""
+        stdout_text = (json_proc.stdout or "").strip()
+        if stdout_text:
+            try:
+                data = json.loads(stdout_text)
+                if isinstance(data, dict) and isinstance(data.get("summary"), dict):
+                    s = data["summary"]
+                    errors = str(s.get("errors", ""))
+                    warnings = str(s.get("warnings", ""))
+                    score = str(s.get("health_score", ""))
+            except json.JSONDecodeError:
+                pass
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out and errors != "":
+            with open(gh_out, "a", encoding="utf-8") as f:
+                f.write(f"errors={errors}\n")
+                f.write(f"warnings={warnings}\n")
+                f.write(f"score={score}\n")
+
+        cmd = [sys.executable, "-m", "skill_lint", *paths, "--no-color", "--format", fmt]
+        if strict:
+            cmd.append("--strict")
+        if ignore:
+            cmd.extend(["--ignore", ignore])
+        if min_score:
+            cmd.extend(["--min-score", min_score])
+
+        result = subprocess.run(cmd, env=env)
+        sys.exit(result.returncode)
+        PYEOF

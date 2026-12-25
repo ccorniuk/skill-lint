@@ -110,7 +110,7 @@ def get_home_mcp_configs(home: Path | None = None) -> list[tuple[Path, str]]:
 def parse_mcp_config_file(path: Path, host: str, scope: str) -> McpConfigDoc | None:
     """Parse an MCP JSON config file; returns None if a shared settings file has no MCP block."""
     try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return None
 
@@ -148,9 +148,10 @@ def _actual_entry_name(file_path: Path) -> str:
     """Return the exact on-disk filename (case-sensitive even on Windows/macOS)."""
     try:
         target_lower = file_path.name.lower()
-        for entry in os.scandir(file_path.parent):
-            if entry.name.lower() == target_lower:
-                return entry.name
+        with os.scandir(file_path.parent) as entries:
+            for entry in entries:
+                if entry.name.lower() == target_lower:
+                    return entry.name
     except OSError:
         pass
     return file_path.name
@@ -180,6 +181,13 @@ def _is_skill_markdown(filename: str) -> bool:
     return filename.lower() == "skill.md"
 
 
+def _is_mcp_config_filename(filename: str) -> bool:
+    low = filename.lower()
+    return low in (".mcp.json", "mcp.json", "mcp_config.json", ".claude.json") or (
+        "mcp" in low and low.endswith(".json")
+    )
+
+
 def _is_misnamed_skill_candidate(filename: str) -> bool:
     low = filename.lower()
     if low == "skill.md":
@@ -201,11 +209,23 @@ def _scan_skills_tree(
         return
 
     found_skill_dirs: set[Path] = set()
+    visited_dirs: set[Path] = set()
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         current = Path(dirpath)
+        try:
+            current_resolved = current.resolve()
+        except OSError:
+            dirnames[:] = []
+            continue
 
-        # Prune ignored/non-source directories in-place
+        # Cycle guard for symlinked directories
+        if current_resolved in visited_dirs:
+            dirnames[:] = []
+            continue
+        visited_dirs.add(current_resolved)
+
+        # Prune ignored/non-source/already-visited directories in-place
         pruned: list[str] = []
         for d in sorted(dirnames):
             if d in SKIP_DIR_NAMES:
@@ -215,12 +235,22 @@ def _scan_skills_tree(
             child_path = current / d
             if config.is_ignored_path(child_path):
                 continue
+            try:
+                child_resolved = child_path.resolve()
+            except OSError:
+                continue
+            if child_resolved in visited_dirs:
+                continue
             pruned.append(d)
         dirnames[:] = pruned
 
         for fname in sorted(filenames):
             if not _is_skill_markdown(fname):
                 continue
+            # Record both resolved and apparent skill dir before skip/dedup checks
+            found_skill_dirs.add(current_resolved)
+            found_skill_dirs.add(current)
+
             fpath = current / fname
             if config.is_ignored_path(fpath):
                 continue
@@ -240,7 +270,6 @@ def _scan_skills_tree(
                 actual_filename=fname,
             )
             result.skills.append(doc)
-            found_skill_dirs.add(current.resolve())
 
     if not check_misnamed_children:
         return
@@ -270,22 +299,32 @@ def _scan_skills_tree(
             if config.is_ignored_path(child):
                 continue
 
-            child_resolved = child.resolve()
-            if child_resolved in found_skill_dirs:
+            try:
+                child_resolved = child.resolve()
+            except OSError:
+                continue
+            if child in found_skill_dirs or child_resolved in found_skill_dirs:
                 continue
 
             # Skip if this child directory contains nested skills underneath it
             has_nested_skill = any(
-                child_resolved in sdir.parents for sdir in found_skill_dirs
+                child_resolved in sdir.parents or child in sdir.parents for sdir in found_skill_dirs
             )
             if has_nested_skill:
                 continue
 
-            # Inspect files inside this directory
+            # Inspect entries inside this directory (following symlinks for valid SKILL.md)
             try:
-                child_files = [e.name for e in os.scandir(child) if e.is_file()]
+                with os.scandir(child) as entries:
+                    child_entries = list(entries)
             except OSError:
                 continue
+
+            # Explicitly skip any child containing a valid SKILL.md (direct or symlinked)
+            if any(_is_skill_markdown(e.name) and e.is_file() for e in child_entries):
+                continue
+
+            child_files = [e.name for e in child_entries if e.is_file()]
 
             candidates = sorted(f for f in child_files if _is_misnamed_skill_candidate(f))
             # Flag if there is a suspiciously named skill file OR any markdown/script file in a skills root
@@ -368,6 +407,13 @@ def discover(
                             actual_filename=actual_name,
                         )
                     )
+            elif _is_mcp_config_filename(actual_name):
+                if resolved not in seen_mcp:
+                    host, _ = _infer_host(target, "workspace")
+                    doc = parse_mcp_config_file(target, host, "workspace")
+                    if doc is not None:
+                        seen_mcp.add(resolved)
+                        result.mcp_configs.append(doc)
             else:
                 if resolved not in seen_instructions:
                     seen_instructions.add(resolved)
@@ -382,10 +428,11 @@ def discover(
         # Target is a directory.
         # Check if it's a workspace root containing instruction files or nested skill folders
         is_explicit_skills_root = target.name.lower() == "skills"
-        has_direct_skill_md = any(
-            entry.is_file() and _is_skill_markdown(entry.name)
-            for entry in os.scandir(target)
-        )
+        with os.scandir(target) as entries:
+            has_direct_skill_md = any(
+                entry.is_file() and _is_skill_markdown(entry.name)
+                for entry in entries
+            )
 
         # Pick up workspace-level instruction files (CLAUDE.md, AGENTS.md, GEMINI.md, .cursorrules)
         for fname, fhost in WORKSPACE_INSTRUCTION_FILES:
@@ -435,9 +482,14 @@ def discover(
 
         # If target itself looks like a single skill dir with a misnamed file (no SKILL.md & no known subdirs)
         if not has_direct_skill_md and not found_known_subdir and not is_explicit_skills_root:
-            if not any(target.resolve() in s.skill_dir.parents or s.skill_dir.resolve() == target.resolve() for s in result.skills):
+            target_resolved = target.resolve()
+            if not any(
+                target_resolved in s.skill_dir.resolve().parents or s.skill_dir.resolve() == target_resolved
+                for s in result.skills
+            ):
                 try:
-                    root_files = [e.name for e in os.scandir(target) if e.is_file()]
+                    with os.scandir(target) as entries:
+                        root_files = [e.name for e in entries if e.is_file()]
                 except OSError:
                     root_files = []
                 misnamed = sorted(f for f in root_files if f.lower().endswith("skill.md") and f.lower() != "skill.md")

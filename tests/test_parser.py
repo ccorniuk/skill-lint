@@ -13,6 +13,7 @@ from skill_lint.parser import (
     parse_skill_file,
     split_frontmatter,
     strip_fenced_code_blocks_preserve_lines,
+    validate_strict_yaml,
 )
 
 
@@ -103,6 +104,96 @@ class TestParser(unittest.TestCase):
             self.assertEqual(doc.name, "demo")
             self.assertEqual(doc.word_count, 42)
             self.assertGreater(doc.frontmatter_est_tokens, 0)
+
+    def test_yaml_indent_zero_list_plain_multiline_and_tricky_scalars(self) -> None:
+        y_list = (
+            "name: demo-tools\n"
+            "description: Valid description for indent zero block list.\n"
+            "tools:\n"
+            "- bash\n"
+            "- read\n"
+        )
+        self.assertEqual(validate_strict_yaml(y_list), [])
+        self.assertEqual(parse_simple_yaml(y_list)["tools"], ["bash", "read"])
+
+        y_plain = (
+            "name: plain-desc\n"
+            "description:\n"
+            "  First line of description.\n"
+            "  https://example.com/docs second line.\n"
+        )
+        self.assertEqual(validate_strict_yaml(y_plain), [])
+        self.assertEqual(
+            parse_simple_yaml(y_plain)["description"],
+            "First line of description. https://example.com/docs second line.",
+        )
+
+        y_block = (
+            "name: block-opts\n"
+            "description: >2- # note\n"
+            "  Folded line one\n"
+            "  Folded line two\n"
+            "notes: |2 # literal note\n"
+            "  alpha\n"
+            "  beta\n"
+        )
+        self.assertEqual(validate_strict_yaml(y_block), [])
+        parsed_block = parse_simple_yaml(y_block)
+        self.assertEqual(parsed_block["description"], "Folded line one Folded line two")
+        self.assertEqual(parsed_block["notes"], "alpha\nbeta")
+
+        y_mq = 'name: multi-q\ndescription: "Line one\n  line two" # comment\n'
+        self.assertEqual(validate_strict_yaml(y_mq), [])
+        self.assertEqual(parse_simple_yaml(y_mq)["description"], "Line one line two")
+
+        y_msq = "name: multi-sq\ndescription: 'Line one\n  line two'\n"
+        self.assertEqual(validate_strict_yaml(y_msq), [])
+        self.assertEqual(parse_simple_yaml(y_msq)["description"], "Line one line two")
+
+        # Comment inside quotes must not be stripped
+        y_hash = 'name: hash-test # trailing\ndescription: "Keep # inside quotes" # outside\n'
+        self.assertEqual(validate_strict_yaml(y_hash), [])
+        self.assertEqual(parse_simple_yaml(y_hash)["description"], "Keep # inside quotes")
+
+        # Tab indentation detected before indent == 0 break
+        y_tab = "name: tab-test\ndescription:\n\tbad indent\n"
+        self.assertTrue(validate_strict_yaml(y_tab))
+
+        # Key:value missing space after colon must be flagged
+        y_nospace = "name:foo\ndescription: Valid description.\n"
+        self.assertTrue(validate_strict_yaml(y_nospace))
+
+        # Inline triple-backtick code span must not swallow the rest of the document
+        md = "```inline```\n[broken](references/missing.md)\n"
+        self.assertEqual(strip_fenced_code_blocks_preserve_lines(md), md)
+
+    def test_yaml_cross_check_with_pyyaml_if_installed(self) -> None:
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+
+        cases = [
+            "name: a\ndescription: ok desc\ntools:\n- x\n- y\n",
+            "name: b\ndescription:\n  Plain line one.\n  Plain line two.\n",
+            "name: c\ndescription: >- # comment\n  One\n  Two\n",
+            "name: d\ndescription: |2\n  L1\n  L2\n",
+            'name: e\ndescription: "Multi\n  line"\n',
+            "name: f\ndescription: 'Multi\n  line'\n",
+            "name: g\ndescription:\n  See https://example.com/path for details.\n",
+            "name: h\ndescription: ok desc\ntools: # note\n- one\n",
+            "name:bad\ndescription: ok desc\n",
+            "name: tab\ndescription:\n\tbad\n",
+            'name: unclosed\ndescription: "missing end\n',
+        ]
+        for ytxt in cases:
+            errs = validate_strict_yaml(ytxt)
+            try:
+                yaml.safe_load(ytxt)
+                py_valid = True
+            except yaml.YAMLError:
+                py_valid = False
+            self.assertEqual(len(errs) == 0, py_valid, f"Verdict mismatch on:\n{ytxt}\nerrs={errs}")
 
 
 if __name__ == "__main__":

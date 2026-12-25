@@ -11,7 +11,8 @@ from skill_lint.models import InstructionDoc, SkillDoc
 
 _FRONTMATTER_OPEN = re.compile(r"^\ufeff?---[ \t]*$")
 _FRONTMATTER_CLOSE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
-_KEY_VAL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_KEY_VAL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:[ \t]+(.*)|[ \t]*)$")
+_BLOCK_SCALAR_RE = re.compile(r"^([>|])([1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$")
 _FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
 
@@ -42,9 +43,41 @@ def content_sha256(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
+def _strip_inline_comment(val: str) -> str:
+    """Strip an unquoted `# comment` preceded by whitespace (or leading `#`)."""
+    s = val.strip()
+    if not s:
+        return ""
+    if s.startswith("#"):
+        return ""
+    quote: str | None = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == "#" and i > 0 and s[i - 1] in (" ", "\t"):
+                return s[:i].rstrip()
+        i += 1
+    return s
+
+
 def _unquote_scalar(val: str) -> str:
     """Strip inline YAML comment (outside quotes) and unquote single/double-quoted scalars."""
-    s = val.strip()
+    s = _strip_inline_comment(val)
     if not s:
         return ""
     if s[0] == '"':
@@ -79,11 +112,32 @@ def _unquote_scalar(val: str) -> str:
             i += 1
         return "".join(out)
 
-    # Unquoted scalar: remove trailing `# comment` preceded by whitespace
-    comment_idx = s.find(" #")
-    if comment_idx != -1:
-        s = s[:comment_idx].rstrip()
     return s
+
+
+def _find_closing_quote(text: str, quote: str) -> int:
+    """Return index of matching unescaped closing quote starting after index 0, or -1."""
+    i = 1
+    while i < len(text):
+        ch = text[i]
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return i
+        else:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                return i
+        i += 1
+    return -1
+
+
+def _is_sequence_line(stripped: str) -> bool:
+    return stripped == "-" or stripped.startswith("- ")
 
 
 def _parse_inline_list(val: str) -> list[str]:
@@ -148,14 +202,22 @@ def parse_simple_yaml(yaml_text: str) -> dict[str, Any]:
             continue
 
         key = match.group(1)
-        val_part = match.group(2).strip()
+        raw_val_part = (match.group(2) or "").strip()
+        val_part = raw_val_part
         idx += 1
 
-        # Case 1: Block scalar (`>`, `>-`, `>+`, `|`, `|-`, `|+`)
-        if val_part in (">", ">-", ">+", "|", "|-", "|+"):
-            is_folded = val_part.startswith(">")
+        # Case 1: Block scalar (`>`, `>-`, `>+`, `|`, `|-`, `|+`, optional indent digit & `# comment`)
+        block_match = _BLOCK_SCALAR_RE.match(val_part)
+        if block_match:
+            is_folded = block_match.group(1) == ">"
+            indicator = block_match.group(2) or ""
+            explicit_indent: int | None = None
+            for ch in indicator:
+                if ch.isdigit():
+                    explicit_indent = int(ch)
+                    break
             block_lines: list[str] = []
-            block_indent: int | None = None
+            block_indent: int | None = explicit_indent
             while idx < total:
                 nxt = lines[idx]
                 if not nxt.strip():
@@ -192,60 +254,120 @@ def parse_simple_yaml(yaml_text: str) -> dict[str, Any]:
                 result[key] = "\n".join(block_lines)
             continue
 
-        # Case 2: Empty value -> nested list, nested dict, or empty scalar
+        # Strip inline comment for empty-value check (`key: # comment`)
+        if _strip_inline_comment(val_part) == "":
+            val_part = ""
+
+        # Case 2: Empty value -> nested list (incl. indent-0 `- item`), nested dict, or plain multiline scalar
         if val_part == "":
             nested_list: list[str] = []
             nested_dict: dict[str, str] = {}
+            plain_parts: list[str] = []
+            mode: str | None = None  # "list" | "dict" | "plain"
             while idx < total:
                 nxt = lines[idx]
                 nxt_stripped = nxt.strip()
                 if not nxt_stripped or nxt_stripped.startswith("#"):
+                    if mode == "plain" and not nxt_stripped:
+                        plain_parts.append("")
                     idx += 1
                     continue
                 nxt_indent = len(nxt) - len(nxt.lstrip(" "))
                 if nxt_indent == 0:
+                    if (mode is None or mode == "list") and _is_sequence_line(nxt_stripped):
+                        mode = "list"
+                        item_raw = "" if nxt_stripped == "-" else nxt_stripped[2:]
+                        nested_list.append(_unquote_scalar(item_raw))
+                        idx += 1
+                        continue
                     break
-                if nxt_stripped.startswith("- "):
-                    nested_list.append(_unquote_scalar(nxt_stripped[2:]))
-                else:
+                if mode is None:
+                    if _is_sequence_line(nxt_stripped):
+                        mode = "list"
+                    elif _KEY_VAL_RE.match(nxt_stripped):
+                        mode = "dict"
+                    else:
+                        mode = "plain"
+                if mode == "list":
+                    if _is_sequence_line(nxt_stripped):
+                        item_raw = "" if nxt_stripped == "-" else nxt_stripped[2:]
+                        nested_list.append(_unquote_scalar(item_raw))
+                    idx += 1
+                elif mode == "dict":
                     sub_match = _KEY_VAL_RE.match(nxt_stripped)
                     if sub_match:
-                        nested_dict[sub_match.group(1)] = _unquote_scalar(sub_match.group(2))
-                idx += 1
-            if nested_list:
+                        nested_dict[sub_match.group(1)] = _unquote_scalar(sub_match.group(2) or "")
+                    idx += 1
+                else:
+                    plain_parts.append(_strip_inline_comment(nxt_stripped))
+                    idx += 1
+            if mode == "list":
                 result[key] = nested_list
-            elif nested_dict:
+            elif mode == "dict":
                 result[key] = nested_dict
+            elif mode == "plain":
+                while plain_parts and plain_parts[-1] == "":
+                    plain_parts.pop()
+                # Fold plain multiline scalar: single newline -> space, blank line -> newline
+                paragraphs = []
+                buf = []
+                for pl in plain_parts:
+                    if pl == "":
+                        if buf:
+                            paragraphs.append(" ".join(buf))
+                            buf = []
+                    else:
+                        buf.append(pl)
+                if buf:
+                    paragraphs.append(" ".join(buf))
+                result[key] = "\n".join(paragraphs)
             else:
                 result[key] = ""
             continue
 
         # Case 3: Inline list `[a, b]`
-        if val_part.startswith("[") and val_part.endswith("]"):
-            result[key] = _parse_inline_list(val_part)
+        uncommented_val = _strip_inline_comment(val_part)
+        if uncommented_val.startswith("[") and uncommented_val.endswith("]"):
+            result[key] = _parse_inline_list(uncommented_val)
             continue
 
-        # Case 4: Inline scalar (possibly followed by indented continuation lines for plain scalars)
-        is_quoted = (val_part.startswith('"') and val_part.endswith('"') and len(val_part) >= 2) or (
-            val_part.startswith("'") and val_part.endswith("'") and len(val_part) >= 2
-        )
-        value = _unquote_scalar(val_part)
-        if not is_quoted:
-            cont_parts = [value]
+        # Case 4: Quoted scalar (single-line or multiline)
+        if val_part[0] in ('"', "'"):
+            quote = val_part[0]
+            close_idx = _find_closing_quote(val_part, quote)
+            if close_idx != -1:
+                result[key] = _unquote_scalar(val_part)
+                continue
+            # Accumulate multiline quoted scalar
+            buf_lines = [val_part]
             while idx < total:
                 nxt = lines[idx]
-                nxt_stripped = nxt.strip()
-                if not nxt_stripped:
-                    break
-                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                if nxt_indent == 0:
-                    break
-                if nxt_stripped.startswith("- ") or _KEY_VAL_RE.match(nxt_stripped):
-                    break
-                cont_parts.append(nxt_stripped)
+                buf_lines.append(nxt.strip())
                 idx += 1
-            value = " ".join(p for p in cont_parts if p)
-        result[key] = value
+                joined = " ".join(part for part in buf_lines if part)
+                if _find_closing_quote(joined, quote) != -1:
+                    result[key] = _unquote_scalar(joined)
+                    break
+            else:
+                result[key] = _unquote_scalar(" ".join(part for part in buf_lines if part))
+            continue
+
+        # Case 5: Plain inline scalar (possibly followed by indented continuation lines)
+        value = _unquote_scalar(val_part)
+        cont_parts = [value]
+        while idx < total:
+            nxt = lines[idx]
+            nxt_stripped = nxt.strip()
+            if not nxt_stripped:
+                break
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_indent == 0:
+                break
+            if _is_sequence_line(nxt_stripped) or _KEY_VAL_RE.match(nxt_stripped):
+                break
+            cont_parts.append(_strip_inline_comment(nxt_stripped))
+            idx += 1
+        result[key] = " ".join(p for p in cont_parts if p)
 
     return result
 
@@ -288,89 +410,106 @@ def validate_strict_yaml(yaml_text: str) -> list[tuple[int, str]]:
             continue
 
         key = match.group(1)
-        val_part = match.group(2).strip()
+        val_part = (match.group(2) or "").strip()
         idx += 1
 
         # Block scalar: skip its indented body lines (free-form text is valid inside block scalars)
-        if val_part in (">", ">-", ">+", "|", "|-", "|+"):
+        if _BLOCK_SCALAR_RE.match(val_part):
             while idx < total:
                 nxt = lines[idx]
                 if not nxt.strip():
                     idx += 1
                     continue
+                nxt_leading = nxt[: len(nxt) - len(nxt.lstrip(" \t"))]
+                if "\t" in nxt_leading:
+                    errors.append((idx + 1, "Tab character used for YAML indentation inside block scalar."))
+                    idx += 1
+                    continue
                 if len(nxt) - len(nxt.lstrip(" ")) == 0:
                     break
-                if "\t" in nxt[: len(nxt) - len(nxt.lstrip(" \t"))]:
-                    errors.append((idx + 1, "Tab character used for YAML indentation inside block scalar."))
                 idx += 1
             continue
 
-        if not val_part:
-            # Nested list or mapping block
+        if not _strip_inline_comment(val_part):
+            # Nested list (including indent-0 `- item`), nested mapping, or plain multiline scalar
+            seen_mode: str | None = None
             while idx < total:
                 nxt = lines[idx]
                 nxt_stripped = nxt.strip()
                 if not nxt_stripped or nxt_stripped.startswith("#"):
                     idx += 1
                     continue
-                if len(nxt) - len(nxt.lstrip(" ")) == 0:
-                    break
-                if "\t" in nxt[: len(nxt) - len(nxt.lstrip(" \t"))]:
+                nxt_leading = nxt[: len(nxt) - len(nxt.lstrip(" \t"))]
+                if "\t" in nxt_leading:
                     errors.append((idx + 1, "Tab character used for YAML indentation."))
+                    idx += 1
+                    continue
+                if len(nxt) - len(nxt.lstrip(" ")) == 0:
+                    if (seen_mode is None or seen_mode == "list") and _is_sequence_line(nxt_stripped):
+                        seen_mode = "list"
+                        idx += 1
+                        continue
+                    break
+                if seen_mode is None:
+                    if _is_sequence_line(nxt_stripped):
+                        seen_mode = "list"
+                    elif _KEY_VAL_RE.match(nxt_stripped):
+                        seen_mode = "dict"
+                    else:
+                        seen_mode = "plain"
                 idx += 1
             continue
 
-        # Quoted scalar checks (verify balanced closing quote on line)
-        if val_part[0] == '"':
-            # Find unescaped closing quote
-            closed = False
-            i = 1
-            while i < len(val_part):
-                if val_part[i] == "\\":
-                    i += 2
-                    continue
-                if val_part[i] == '"':
-                    rest = val_part[i + 1 :].strip()
-                    if not rest or rest.startswith("#"):
-                        closed = True
-                    else:
-                        errors.append(
-                            (line_no, f"Unexpected trailing characters after closing quote in `{key}`: {rest[:40]}")
+        # Quoted scalar checks (support multiline quoted scalars!)
+        if val_part[0] in ('"', "'"):
+            quote = val_part[0]
+            quote_label = "double" if quote == '"' else "single"
+            close_idx = _find_closing_quote(val_part, quote)
+            if close_idx != -1:
+                rest = val_part[close_idx + 1 :].strip()
+                if rest and not rest.startswith("#"):
+                    errors.append(
+                        (
+                            line_no,
+                            f"Unexpected trailing characters after closing {quote_label} quote in `{key}`: {rest[:40]}",
                         )
-                        closed = True
-                    break
-                i += 1
-            if not closed:
-                errors.append((line_no, f"Unclosed double-quoted string in `{key}`."))
-            continue
+                    )
+                continue
 
-        if val_part[0] == "'":
+            # Scan continuation lines for the matching closing quote
+            accum = val_part
             closed = False
-            i = 1
-            while i < len(val_part):
-                if val_part[i] == "'":
-                    if i + 1 < len(val_part) and val_part[i + 1] == "'":
-                        i += 2
-                        continue
-                    rest = val_part[i + 1 :].strip()
-                    if not rest or rest.startswith("#"):
-                        closed = True
-                    else:
+            while idx < total:
+                nxt = lines[idx]
+                nxt_line_no = idx + 1
+                nxt_leading = nxt[: len(nxt) - len(nxt.lstrip(" \t"))]
+                if nxt.strip() and "\t" in nxt_leading:
+                    errors.append((nxt_line_no, "Tab character used for YAML indentation."))
+                if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) == 0:
+                    # Wait: in YAML a closing quote can sit on an indent-0 or indented continuation;
+                    # only stop early if it looks like a new top-level key without closing quote.
+                    if _KEY_VAL_RE.match(nxt):
+                        break
+                accum = accum + "\n" + nxt
+                idx += 1
+                close_idx = _find_closing_quote(accum, quote)
+                if close_idx != -1:
+                    rest = accum[close_idx + 1 :].strip()
+                    if rest and not rest.startswith("#"):
                         errors.append(
-                            (line_no, f"Unexpected trailing characters after closing single quote in `{key}`: {rest[:40]}")
+                            (
+                                nxt_line_no,
+                                f"Unexpected trailing characters after closing {quote_label} quote in `{key}`: {rest[:40]}",
+                            )
                         )
-                        closed = True
+                    closed = True
                     break
-                i += 1
             if not closed:
-                errors.append((line_no, f"Unclosed single-quoted string in `{key}`."))
+                errors.append((line_no, f"Unclosed {quote_label}-quoted string in `{key}`."))
             continue
 
         # Strip inline `# comment` preceded by whitespace for unquoted checks
-        unquoted = val_part
-        c_idx = unquoted.find(" #")
-        if c_idx != -1:
-            unquoted = unquoted[:c_idx].rstrip()
+        unquoted = _strip_inline_comment(val_part)
 
         # Unquoted flow sequence/mapping starting with `[` or `{` must close cleanly at end
         if unquoted.startswith("[") and not unquoted.endswith("]"):
@@ -449,6 +588,9 @@ def strip_fenced_code_blocks_preserve_lines(markdown_text: str) -> str:
         if not in_fence:
             if m:
                 marker = m.group(1)
+                if marker[0] == "`" and "`" in line[m.end() :]:
+                    out.append(line)
+                    continue
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
@@ -488,7 +630,7 @@ def parse_skill_file(
 
     return SkillDoc(
         path=path,
-        skill_dir=path.parent,
+        skill_dir=path.resolve().parent,
         host=host,
         raw_text=norm,
         has_frontmatter=has_fm,

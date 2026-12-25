@@ -279,6 +279,216 @@ class TestRules(unittest.TestCase):
             self.assertIn("SL502", rule_ids)
             self.assertLess(report.health_score, 80)
 
+    def test_sl501_bearer_placeholder_interpolation_and_non_secret_suffixes(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            mcp_payload = {
+                "mcpServers": {
+                    "hf": {
+                        "url": "https://example.com/mcp",
+                        "headers": {
+                            "Authorization": "Bearer ${input:hf_token}",
+                            "X-Alt": "Bearer ${NOTION_API_KEY}",
+                            "X-Win": "Token %API_TOKEN%",
+                            "X-Mustache": "Bearer {{api_token}}",
+                            "X-Angle": "Bearer <token>",
+                            "X-Shell": "Bearer $MY_TOKEN",
+                        },
+                        "env": {
+                            "AUTH_SERVER_URL": "https://auth.example.com/oauth2",
+                            "TOKEN_CACHE_DIR": "/var/cache/tokens",
+                            "CREDENTIAL_PROVIDER": "default_chain",
+                            "AUTH_METHOD": "oauth2_pkce_flow",
+                        },
+                    },
+                    "leaked-url": {
+                        "env": {
+                            "AUTH_URL": "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+                        }
+                    },
+                }
+            }
+            (repo / ".mcp.json").write_text(json.dumps(mcp_payload), encoding="utf-8")
+            rule_ids, report = self._lint_dir(repo)
+            sl501 = [f for f in report.findings if f.rule_id == "SL501"]
+            self.assertEqual(len(sl501), 1)
+            self.assertIn("leaked-url", sl501[0].message)
+
+    def test_sl201_translations_partitioned_and_three_copy_diff_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills = Path(tmp) / "skills"
+            for loc, extra in [("en", "English text."), ("zh-cn", "Chinese text."), ("ja", "Japanese text.")]:
+                _write(
+                    skills / loc / "demo" / "SKILL.md",
+                    f"---\nname: demo\ndescription: Demo skill explaining localization clearly.\n---\n{extra}\n" + _body(35),
+                )
+            _write(
+                skills / "locales" / "fr" / "demo" / "SKILL.md",
+                "---\nname: demo\ndescription: Demo skill explaining localization clearly.\n---\nFrench text.\n" + _body(35),
+            )
+            _, rep_loc = self._lint_dir(skills)
+            sl201_loc = [f for f in rep_loc.findings if f.rule_id == "SL201"]
+            self.assertEqual(sl201_loc, [])
+
+            # 3-copy drift: first two copies match, third copy drifted -> diff must compare differing copies!
+            home = Path(tmp) / "home"
+            base_txt = (
+                "---\nname: sync-me\ndescription: Sync this skill cleanly across hosts.\n---\n" + _body(35)
+            )
+            _write(home / ".claude" / "skills" / "sync-me" / "SKILL.md", base_txt)
+            _write(home / ".codex" / "skills" / "sync-me" / "SKILL.md", base_txt)
+            _write(home / ".gemini" / "config" / "skills" / "sync-me" / "SKILL.md", base_txt + "Third copy drift line.\n")
+            cfg = LintConfig(diff_drift=True)
+            disc = discover([], scan_all=True, config=cfg, home=home)
+            rep_3 = run_lint(disc, cfg)
+            drifted = [g for g in rep_3.drift_groups if g.skill_name == "sync-me"]
+            self.assertEqual(len(drifted), 1)
+            self.assertTrue(drifted[0].drifted)
+            self.assertIn("Third copy drift line.", drifted[0].diff_preview)
+
+    def test_sl401_symlinked_skill_inline_code_placeholders_and_plugin_layout(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Symlinked SKILL.md target parent check (mock Path.resolve to test deterministically on Windows)
+            apparent = root / "links" / "alpha"
+            real = root / "real" / "alpha"
+            _write(real / "references" / "real-guide.md", "# Real Guide\n")
+            _write(
+                apparent / "SKILL.md",
+                "---\nname: alpha\ndescription: Alpha skill verifying symlinked relative refs.\n---\n"
+                + _body(35)
+                + "See [guide](references/real-guide.md).\n",
+            )
+            orig_resolve = Path.resolve
+
+            def fake_resolve(self: Path, strict: bool = False) -> Path:
+                if self == apparent / "SKILL.md":
+                    return real / "SKILL.md"
+                return orig_resolve(self, strict=strict)
+
+            with patch.object(Path, "resolve", fake_resolve):
+                _, rep_sym = self._lint_dir(root / "links")
+            self.assertEqual([f for f in rep_sym.findings if f.rule_id == "SL401"], [])
+
+            # Inline code span masking, RFC 3986 schemes, placeholders, and hard error for real missing ref
+            plugins = root / "plugins"
+            _write(
+                plugins / "one" / "skills" / "one" / "SKILL.md",
+                "---\nname: one\ndescription: Plugin one verifying cross-plugin and placeholder link guards.\n---\n"
+                + _body(35)
+                + "Inline `[link](path/to/file.md)` and [ftp](ftp://example.com/x) and [dots](...) and [eg](your-skill/example.md).\n"
+                + "Example: e.g. [sample](my-skill/demo.md) and [bracket](references/[name].md).\n"
+                + "Cross-plugin possessive: two's `references/spec.md`.\n"
+                + "Cross-plugin named: [spec](two/references/spec.md) and [rel](../two/skills/two/references/spec.md).\n"
+                + "Real broken: [missing](references/missing.md).\n",
+            )
+            _write(plugins / "two" / "skills" / "two" / "references" / "spec.md", "# Spec\n")
+            _write(
+                plugins / "two" / "skills" / "two" / "SKILL.md",
+                "---\nname: two\ndescription: Plugin two providing shared spec references.\n---\n" + _body(35),
+            )
+            _, rep_pl = self._lint_dir(plugins)
+            sl401 = [f for f in rep_pl.findings if f.rule_id == "SL401"]
+            self.assertEqual(len(sl401), 1)
+            self.assertIn("references/missing.md", sl401[0].message)
+
+    def test_sl301_negative_scope_and_1500_skill_performance(self) -> None:
+        import random
+        import time
+        from skill_lint.models import SkillDoc
+        from skill_lint.rules import _check_competing_triggers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skills = Path(tmp) / "skills"
+            _write(
+                skills / "video-editor" / "SKILL.md",
+                "---\nname: video-editor\n"
+                "description: Edit camera footage, color grade clips, and export YouTube videos. "
+                "Do NOT trigger for podcast transcripts, blog drafting, or newsletter campaigns.\n---\n"
+                + _body(35),
+            )
+            _write(
+                skills / "blog-writer" / "SKILL.md",
+                "---\nname: blog-writer\n"
+                "description: Write podcast transcripts, blog drafting, and newsletter campaigns cleanly. "
+                "Not for camera footage or color grading.\n---\n"
+                + _body(35),
+            )
+            _, rep = self._lint_dir(skills)
+            self.assertEqual([f for f in rep.findings if f.rule_id == "SL301"], [])
+
+        random.seed(42)
+        vocab = [f"domain{i}" for i in range(400)] + [
+            "deploy", "cloud", "docker", "kube", "react", "python", "sql",
+            "video", "audio", "email", "slack", "notion", "github", "lint", "audit",
+        ]
+        synth = [
+            SkillDoc(
+                path=Path(f"/fake/skills/skill-{i}/SKILL.md"),
+                skill_dir=Path(f"/fake/skills/skill-{i}"),
+                host="workspace",
+                raw_text="",
+                has_frontmatter=True,
+                frontmatter_closed=True,
+                frontmatter={
+                    "name": f"skill-{i}",
+                    "description": "Automate " + " ".join(random.sample(vocab, 10)) + " pipelines reliably for engineering teams.",
+                },
+                frontmatter_raw="",
+                body="word " * 40,
+                body_start_line=5,
+                line_count=50,
+                word_count=40,
+                est_tokens=60,
+                frontmatter_est_tokens=20,
+                content_hash=f"hash-{i}",
+            )
+            for i in range(1500)
+        ]
+        t0 = time.perf_counter()
+        _check_competing_triggers(synth, LintConfig(), [])
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.0, f"1,500-skill overlap check too slow: {elapsed:.3f}s")
+
+    def test_sl404_finditer_sl402_escapes_and_sl302_instruction_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok_a = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            tok_b = "gho_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+            _write(
+                root / "skills" / "sec-check" / "SKILL.md",
+                "---\nname: sec-check\ndescription: Verify secret finditer and path escape handling.\n---\n"
+                + _body(35)
+                + f"# example line must not hide real tokens: {tok_a} {tok_b}\n"
+                + "Forward slash path: C:/Users/jdoe/app\n"
+                + "Escapes ignored: D:\\n E:\\t F:\\d+ G:\\s* H:\\w+ I:\\b\n"
+                + "Trailing punct ignored: /home/user.\n",
+            )
+            _, rep = self._lint_dir(root / "skills")
+            sl404 = [f for f in rep.findings if f.rule_id == "SL404"]
+            self.assertEqual(len(sl404), 2)
+            sl402 = [f for f in rep.findings if f.rule_id == "SL402"]
+            self.assertEqual(len(sl402), 1)
+            self.assertIn("C:/Users/jdoe", sl402[0].message)
+            self.assertNotIn("D:\\n", sl402[0].message)
+            self.assertNotIn("/home/user", sl402[0].message)
+
+            # SL302 distinguishes global vs workspace instruction paths
+            home = root / "home"
+            shared_line = "Always validate inputs, check error codes, and verify outputs before declaring any task finished.\n"
+            _write(home / ".claude" / "CLAUDE.md", shared_line)
+            _write(root / "ws" / "CLAUDE.md", shared_line)
+            disc = discover([root / "ws"], scan_all=True, config=LintConfig(), home=home)
+            rep_inst = run_lint(disc, LintConfig())
+            sl302 = [f for f in rep_inst.findings if f.rule_id == "SL302"]
+            self.assertEqual(len(sl302), 1)
+            self.assertIn("global:", sl302[0].message)
+            self.assertIn("workspace:", sl302[0].message)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,10 +61,43 @@ _SIBLING_OWNER_RE = re.compile(r"([a-z0-9][a-z0-9-]{1,63})(?:\s+skill)?['\u2019]
 _DUP_FRONTMATTER_RE = re.compile(r"^\s*---[ \t]*\n(?:[^\n]*\n){1,30}?---[ \t]*(?:\n|$)")
 
 # Hardcoded local filesystem path patterns
-_WIN_USER_PATH_RE = re.compile(r"\b[A-Za-z]:\\Users\\([^\\\s\"'`<>|]+)", re.IGNORECASE)
+_WIN_USER_PATH_RE = re.compile(r"\b[A-Za-z]:[/\\]Users[/\\]([^/\\\s\"'`<>|]+)", re.IGNORECASE)
 _MAC_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/Users/([^/\s\"'`<>|]+)")
 _LINUX_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/home/([^/\s\"'`<>|]+)")
 _WIN_ALT_DRIVE_RE = re.compile(r"\b([D-Z]):\\([A-Za-z0-9_.-][^\\\s\"'`<>|]*)", re.IGNORECASE)
+_ESCAPE_SEQ_RE = re.compile(r"^[nrtdswb](?:[+*?]|$)", re.IGNORECASE)
+
+# Inline code span masker preserving character offsets for sibling-owner regex checks
+_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+# RFC 3986 URI scheme (e.g. https:, mailto:, ftp:, obsidian:, vscode:)
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# Cross-plugin relative path pointing into another plugin/skill directory
+_PLUGIN_REL_REF_RE = re.compile(r"^(?:\.\./)+([^/]+)(?:/skills/([^/]+))?/(.+)$")
+# Placeholder/example path fragments exempted from SL401
+_EXAMPLE_PATH_SUBSTRINGS = ("path/to/", "your-", "your_", "/example/", "example.md", "foo/", "bar/", "baz/")
+_EXAMPLE_LINE_HINT_RE = re.compile(r"\b(?:e\.g\.|for example|such as|example:)(?!\w)", re.IGNORECASE)
+
+# Locale / translation directory detection for SL201 partitioning
+_LOCALE_CONTAINER_DIRS: set[str] = {"locales", "i18n", "translations", "lang", "l10n", "locale"}
+_LOCALE_TAG_RE = re.compile(
+    r"^(?:"
+    r"zh(?:-(?:cn|tw|hans|hant|hk))?"
+    r"|en(?:-(?:us|gb))?"
+    r"|ja|ko"
+    r"|es(?:-[a-z]{2})?"
+    r"|fr(?:-[a-z]{2})?"
+    r"|de(?:-[a-z]{2})?"
+    r"|pt(?:-(?:br|pt))?"
+    r"|ru|it|nl|pl|vi|th|ar|hi|tr|uk|id|sv|da|fi|no|nb|nn|cs|he|ro|hu"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Negative-scope exclusion clauses stripped before competing-trigger extraction (SL301)
+_NEG_SCOPE_RE = re.compile(
+    r"\b(?:do\s+not|don['\u2019]?t)\s+(?:trigger|use|activate|apply|invoke|run)(?:\s+this(?:\s+skill)?)?(?:\s+(?:for|when|if|on))?\b[^.;\n]*|\bnot\s+for\b[^.;\n]*",
+    re.IGNORECASE,
+)
 
 _PLACEHOLDER_USERS: set[str] = {
     "user",
@@ -108,6 +141,8 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _SECRET_PLACEHOLDER_HINTS = ("xxxx", "example", "placeholder", "your_", "redacted", "dummy", "test_key", "fake")
 _SENSITIVE_MCP_KEY_RE = re.compile(r"(?:TOKEN|SECRET|API_?KEY|PASSWORD|PASSWD|AUTH|BEARER|CREDENTIAL)", re.IGNORECASE)
+_PLACEHOLDER_INTERP_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{\{[^}]+\}\}|<[^>\s]+>")
+_NON_SECRET_KEY_SUFFIXES = ("_URL", "_URI", "_DIR", "_PATH", "_FILE", "_MODE", "_METHOD", "_TYPE", "_PROVIDER", "_HOST")
 
 # Generic boilerplate stopwords excluded from competing-trigger similarity
 _STOPWORDS: set[str] = {
@@ -528,14 +563,32 @@ def _check_misnamed_dirs(
         )
 
 
+def _detect_locale_tag(path: Path, skill_name: str = "") -> str:
+    """Return normalized locale tag if the skill lives under a translation/locale path."""
+    parts = [p.lower() for p in path.parts[:-1]]  # exclude filename (SKILL.md)
+    name_low = skill_name.lower()
+    for idx, part in enumerate(parts):
+        if part in _LOCALE_CONTAINER_DIRS:
+            if idx + 1 < len(parts) and parts[idx + 1] != name_low and _LOCALE_TAG_RE.match(parts[idx + 1]):
+                return parts[idx + 1]
+            return part
+    for part in reversed(parts):
+        if part == name_low:
+            continue
+        if _LOCALE_TAG_RE.match(part):
+            return part
+    return ""
+
+
 def _check_drift_and_duplicates(
     skills: list[SkillDoc],
     config: LintConfig,
     findings: list[Finding],
 ) -> list[DriftGroup]:
-    by_name: dict[str, list[SkillDoc]] = defaultdict(list)
+    by_name: dict[tuple[str, str], list[SkillDoc]] = defaultdict(list)
     for skill in skills:
-        key = skill.display_name.lower()
+        locale_tag = _detect_locale_tag(skill.path, skill.display_name)
+        key = (skill.display_name.lower(), locale_tag)
         by_name[key].append(skill)
 
     groups: list[DriftGroup] = []
@@ -549,7 +602,8 @@ def _check_drift_and_duplicates(
 
         diff_preview = ""
         if drifted:
-            first, second = entries[0], entries[1]
+            first = entries[0]
+            second = next((e for e in entries[1:] if e.content_hash != first.content_hash), entries[1])
             diff_lines = list(
                 difflib.unified_diff(
                     first.raw_text.split("\n"),
@@ -578,7 +632,7 @@ def _check_drift_and_duplicates(
                     severity="error",
                     message=(
                         f"Skill '{entries[0].display_name}' exists in {len(entries)} places and HAS DRIFTED "
-                        f"(+{added}/-{removed} lines between first two copies): {locs}"
+                        f"(+{added}/-{removed} lines between differing copies): {locs}"
                     ),
                     path=entries[0].path,
                     skill_name=entries[0].display_name,
@@ -620,7 +674,8 @@ def _check_drift_and_duplicates(
 
 def _extract_meaningful_terms(text: str) -> list[str]:
     """Extract normalized domain keywords + bigrams from a skill description."""
-    raw_tokens = [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
+    cleaned = _NEG_SCOPE_RE.sub(" ", text)
+    raw_tokens = [t for t in _TOKEN_RE.findall(cleaned.lower()) if t not in _STOPWORDS]
     # Simple plural normalization for stronger matching (e.g. videos -> video, posts -> post)
     norm_tokens: list[str] = []
     for tok in raw_tokens:
@@ -640,7 +695,17 @@ def _check_competing_triggers(
     config: LintConfig,
     findings: list[Finding],
 ) -> list[OverlapPair]:
-    eligible = [s for s in skills if len(s.description) >= config.min_description_chars]
+    # Deduplicate identical copies before IDF calculation to prevent duplicate IDF skew
+    seen_sigs: set[tuple[str, str]] = set()
+    eligible: list[SkillDoc] = []
+    for s in skills:
+        if len(s.description) < config.min_description_chars:
+            continue
+        sig = (s.display_name.lower(), s.content_hash)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        eligible.append(s)
     if len(eligible) < 2:
         return []
 
@@ -653,9 +718,13 @@ def _check_competing_triggers(
     n_docs = len(eligible)
     vectors: list[dict[str, float]] = []
     norms: list[float] = []
+    unigrams: list[tuple[str, ...]] = []
+    name_lows: list[str] = [s.display_name.lower() for s in eligible]
+
     for terms in term_lists:
         tf = Counter(terms)
         vec: dict[str, float] = {}
+        uni: list[str] = []
         for t, count in tf.items():
             # Smooth IDF so common domain terms are down-weighted while distinct triggers stand out
             idf = math.log((n_docs + 1.0) / (doc_freq[t] + 1.0)) + 1.0
@@ -663,61 +732,87 @@ def _check_competing_triggers(
             # Slight boost for bigrams
             if " " in t:
                 weight *= 1.15
+            else:
+                uni.append(t)
             vec[t] = weight
         norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+        inv_norm = 1.0 / norm
+        for t in vec:
+            vec[t] *= inv_norm
         vectors.append(vec)
-        norms.append(norm)
+        norms.append(1.0)
+        unigrams.append(tuple(uni))
 
+    # Inverted index over unigrams (query already-indexed j < i to avoid O(N^2) pair scans).
+    # On large corpora (>= 50 skills), skip ultra-common boilerplate unigrams (>15% doc freq)
+    # when generating candidates, while still verifying full cosine & >= 3 shared unigrams.
+    max_df = n_docs if n_docs < 50 else max(30, int(n_docs * 0.15))
+    min_cand = 3 if n_docs < 50 else 2
+    index_unigrams: list[tuple[str, ...]] = [
+        tuple(t for t in u if doc_freq[t] <= max_df) for u in unigrams
+    ]
+
+    postings: dict[str, list[int]] = defaultdict(list)
     best_by_name_pair: dict[tuple[str, str], OverlapPair] = {}
+    threshold = config.overlap_threshold
 
-    for i in range(len(eligible)):
-        sa = eligible[i]
+    for i in range(n_docs):
         va = vectors[i]
-        na = norms[i]
         if not va:
             continue
-        for j in range(i + 1, len(eligible)):
-            sb = eligible[j]
-            # Skip identical skill names (already handled by drift/duplicate rules SL201/SL202)
-            if sa.display_name.lower() == sb.display_name.lower():
+        idx_uni_i = index_unigrams[i]
+        shared_counts: dict[int, int] = {}
+        for t in idx_uni_i:
+            plist = postings.get(t)
+            if not plist:
                 continue
-            vb = vectors[j]
-            if not vb:
-                continue
+            for j in plist:
+                shared_counts[j] = shared_counts.get(j, 0) + 1
 
-            shared_keys = set(va).intersection(vb)
-            if not shared_keys:
-                continue
+        if shared_counts:
+            name_a = name_lows[i]
+            sa = eligible[i]
+            uni_i = unigrams[i]
+            for j, cnt in shared_counts.items():
+                if cnt < min_cand:
+                    continue
+                name_b = name_lows[j]
+                if name_a == name_b:
+                    continue
+                vb = vectors[j]
+                # Iterate over the smaller dict for fast pre-normalized dot product
+                if len(va) <= len(vb):
+                    score = sum(w * vb[k] for k, w in va.items() if k in vb)
+                else:
+                    score = sum(va[k] * w for k, w in vb.items() if k in va)
+                if score < threshold:
+                    continue
 
-            shared_unigrams = sorted(k for k in shared_keys if " " not in k)
-            if len(shared_unigrams) < 3:
-                continue
+                shared_unigrams = sorted(k for k in uni_i if k in vb)
+                if len(shared_unigrams) < 3:
+                    continue
+                pair_key = (name_a, name_b) if name_a < name_b else (name_b, name_a)
+                top_terms = sorted(
+                    shared_unigrams,
+                    key=lambda k: -(va[k] + vb[k]),
+                )[:8]
+                sb = eligible[j]
+                candidate = OverlapPair(
+                    skill_a=sb.display_name,
+                    host_a=sb.host,
+                    path_a=sb.path,
+                    skill_b=sa.display_name,
+                    host_b=sa.host,
+                    path_b=sa.path,
+                    score=score,
+                    shared_terms=top_terms,
+                )
+                prev = best_by_name_pair.get(pair_key)
+                if prev is None or candidate.score > prev.score:
+                    best_by_name_pair[pair_key] = candidate
 
-            dot = sum(va[k] * vb[k] for k in shared_keys)
-            score = dot / (na * norms[j])
-            if score < config.overlap_threshold:
-                continue
-
-            pair_key = tuple(sorted((sa.display_name.lower(), sb.display_name.lower())))
-            # Rank shared terms by combined TF-IDF weight for readable diagnostics
-            top_terms = sorted(
-                shared_unigrams,
-                key=lambda k: -(va[k] + vb[k]),
-            )[:8]
-
-            candidate = OverlapPair(
-                skill_a=sa.display_name,
-                host_a=sa.host,
-                path_a=sa.path,
-                skill_b=sb.display_name,
-                host_b=sb.host,
-                path_b=sb.path,
-                score=score,
-                shared_terms=top_terms,
-            )
-            prev = best_by_name_pair.get(pair_key)
-            if prev is None or candidate.score > prev.score:
-                best_by_name_pair[pair_key] = candidate
+        for t in idx_uni_i:
+            postings[t].append(i)
 
     overlaps = sorted(best_by_name_pair.values(), key=lambda o: (-o.score, o.skill_a, o.skill_b))
 
@@ -791,7 +886,13 @@ def _check_repeated_rules(
         _collect(skill.body, skill.path, f"skill:{skill.display_name}")
 
     for inst in instructions:
-        _collect(inst.raw_text, inst.path, f"inst:{inst.path.name}")
+        try:
+            rel = inst.path.resolve().relative_to(Path.home().resolve())
+            inst_display = f"~/{rel.as_posix()}"
+        except (ValueError, RuntimeError):
+            parent_name = inst.path.parent.name
+            inst_display = f"{parent_name}/{inst.path.name}" if parent_name else inst.path.name
+        _collect(inst.raw_text, inst.path, f"inst:{inst.scope}:{inst_display}")
 
     emitted = 0
     for norm_text, locs in sorted(occurrences.items(), key=lambda kv: (-len(kv[1]), kv[0])):
@@ -822,18 +923,70 @@ def _check_repeated_rules(
             break
 
 
-def _is_external_or_template_target(target: str) -> bool:
+def _mask_inline_code_preserve_offsets(line: str) -> str:
+    """Replace inline code spans with spaces of equal length to preserve match offsets."""
+    return _INLINE_CODE_SPAN_RE.sub(lambda m: " " * len(m.group(0)), line)
+
+
+def _is_external_or_template_target(target: str, line: str = "") -> bool:
     t = target.strip()
     if not t:
         return True
-    low = t.lower()
-    if low.startswith(("http://", "https://", "mailto:", "file://", "tel:", "data:", "#")):
+    if t.startswith("#"):
         return True
-    if any(ch in t for ch in ("<", ">", "{", "}", "*", "$", "%")):
+    # Any RFC 3986 URI scheme (http:, https:, ftp:, mailto:, vscode:, obsidian:, etc.)
+    if _URI_SCHEME_RE.match(t):
+        return True
+    if "..." in t:
+        return True
+    if any(ch in t for ch in ("<", ">", "{", "}", "[", "]", "*", "$", "%")):
+        return True
+    low = t.lower()
+    if any(ph in low for ph in _EXAMPLE_PATH_SUBSTRINGS):
+        return True
+    if "my-skill/" in low and _EXAMPLE_LINE_HINT_RE.search(line):
         return True
     # Windows drive path or absolute unix path (handled by SL402, not relative ref SL401)
     if re.match(r"^[A-Za-z]:[/\\]", t) or t.startswith("/"):
         return True
+    return False
+
+
+def _build_skills_dir_index(skills: list[SkillDoc]) -> dict[str, list[Path]]:
+    """Index all discovered skill directories (apparent and resolved) by name and folder name."""
+    index: dict[str, list[Path]] = defaultdict(list)
+    for s in skills:
+        keys = {s.display_name.lower(), s.skill_dir.name.lower(), s.path.parent.name.lower()}
+        candidate_dirs: list[Path] = []
+        for d in (s.skill_dir, s.path.parent, s.path.resolve().parent):
+            if d not in candidate_dirs:
+                candidate_dirs.append(d)
+        for key in keys:
+            if not key:
+                continue
+            bucket = index[key]
+            for d in candidate_dirs:
+                if d not in bucket:
+                    bucket.append(d)
+    return index
+
+
+def _target_exists_for_skill(skill: SkillDoc, clean_rel: str) -> bool:
+    """Check whether clean_rel exists relative to apparent or resolved skill directory."""
+    for base in (skill.skill_dir, skill.path.parent, skill.path.resolve().parent):
+        if (base / clean_rel).exists():
+            return True
+    return False
+
+
+def _target_exists_in_indexed_skills(
+    sibling_name: str,
+    rel_path: str,
+    skills_by_name: dict[str, list[Path]],
+) -> bool:
+    for base_dir in skills_by_name.get(sibling_name.lower(), ()):
+        if (base_dir / rel_path).exists():
+            return True
     return False
 
 
@@ -843,6 +996,8 @@ def _check_portability_and_safety(
     config: LintConfig,
     findings: list[Finding],
 ) -> None:
+    skills_by_name = _build_skills_dir_index(skills)
+
     # SL401: Broken relative references inside SKILL.md (outside fenced code blocks)
     for skill in skills:
         cleaned_body = strip_fenced_code_blocks_preserve_lines(skill.body)
@@ -851,29 +1006,46 @@ def _check_portability_and_safety(
 
         for offset, line in enumerate(lines):
             line_no = skill.body_start_line + offset
+            masked_line = _mask_inline_code_preserve_offsets(line)
             candidates: list[tuple[str, int]] = []
-            for m in _MD_LINK_RE.finditer(line):
+            for m in _MD_LINK_RE.finditer(masked_line):
                 candidates.append((m.group(1), m.start()))
             for m in _BACKTICK_REL_PATH_RE.finditer(line):
                 candidates.append((m.group(1), m.start()))
 
             for raw_target, match_start in candidates:
-                if _is_external_or_template_target(raw_target):
+                if _is_external_or_template_target(raw_target, line):
                     continue
                 # Strip anchor `#...` or query `?...`
                 clean_rel = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
                 if not clean_rel or clean_rel in reported_targets:
                     continue
-                resolved = skill.skill_dir / clean_rel
-                if resolved.exists():
+                if _target_exists_for_skill(skill, clean_rel):
                     continue
                 # Check sibling-skill possessive reference (e.g. "content-review's `references/ai-patterns.md`")
                 prefix_text = line[:match_start]
                 owner_match = _SIBLING_OWNER_RE.search(prefix_text)
                 if owner_match:
                     sibling_name = owner_match.group(1)
-                    sibling_target = skill.skill_dir.parent / sibling_name / clean_rel
-                    if sibling_target.exists():
+                    if (
+                        (skill.skill_dir.parent / sibling_name / clean_rel).exists()
+                        or (skill.path.parent.parent / sibling_name / clean_rel).exists()
+                        or (skill.path.resolve().parent.parent / sibling_name / clean_rel).exists()
+                        or _target_exists_in_indexed_skills(sibling_name, clean_rel, skills_by_name)
+                    ):
+                        continue
+                # Check `<sibling_name>/<rest>` or `../<plugin>/skills/<name>/<rest>` via index
+                if "/" in clean_rel and not clean_rel.startswith((".", "/")):
+                    first_seg, rest = clean_rel.split("/", 1)
+                    if _target_exists_in_indexed_skills(first_seg, rest, skills_by_name):
+                        continue
+                plugin_m = _PLUGIN_REL_REF_RE.match(clean_rel)
+                if plugin_m:
+                    plugin_or_skill = plugin_m.group(2) or plugin_m.group(1)
+                    rest = plugin_m.group(3)
+                    if _target_exists_in_indexed_skills(plugin_or_skill, rest, skills_by_name):
+                        continue
+                    if _target_exists_in_indexed_skills(plugin_m.group(1), rest, skills_by_name):
                         continue
                 reported_targets.add(clean_rel)
                 _emit(
@@ -937,30 +1109,27 @@ def _check_portability_and_safety(
     ]
     for raw_text, fpath, sname, host in all_targets:
         for line_no, line in enumerate(raw_text.split("\n"), start=1):
-            low_line = line.lower()
             for label, pat in _SECRET_PATTERNS:
-                match = pat.search(line)
-                if not match:
-                    continue
-                token_val = match.group(0)
-                if any(h in token_val.lower() or h in low_line for h in _SECRET_PLACEHOLDER_HINTS):
-                    continue
-                masked = token_val[:8] + "..." + token_val[-4:] if len(token_val) > 16 else "***"
-                _emit(
-                    findings,
-                    config,
-                    Finding(
-                        rule_id="SL404",
-                        severity="error",
-                        message=f"Possible hardcoded {label} detected (`{masked}`).",
-                        path=fpath,
-                        line=line_no,
-                        skill_name=sname,
-                        host=host,
-                        suggestion="Remove the credential immediately, rotate it if exposed, and read secrets from environment variables.",
-                        decision_hint="Retire",
-                    ),
-                )
+                for match in pat.finditer(line):
+                    token_val = match.group(0)
+                    if any(h in token_val.lower() for h in _SECRET_PLACEHOLDER_HINTS):
+                        continue
+                    masked = token_val[:8] + "..." + token_val[-4:] if len(token_val) > 16 else "***"
+                    _emit(
+                        findings,
+                        config,
+                        Finding(
+                            rule_id="SL404",
+                            severity="error",
+                            message=f"Possible hardcoded {label} detected (`{masked}`).",
+                            path=fpath,
+                            line=line_no,
+                            skill_name=sname,
+                            host=host,
+                            suggestion="Remove the credential immediately, rotate it if exposed, and read secrets from environment variables.",
+                            decision_hint="Retire",
+                        ),
+                    )
 
 
 def _scan_hardcoded_paths(
@@ -977,7 +1146,10 @@ def _scan_hardcoded_paths(
     for line_no, line in enumerate(raw_text.split("\n"), start=1):
         for pat in (_WIN_USER_PATH_RE, _MAC_USER_PATH_RE, _LINUX_USER_PATH_RE):
             for m in pat.finditer(line):
-                user_seg = m.group(1).strip().lower()
+                raw_seg = m.group(1).strip()
+                if raw_seg != "..." and not raw_seg.endswith("..."):
+                    raw_seg = raw_seg.rstrip(".,;:!?)")
+                user_seg = raw_seg.lower()
                 if (
                     user_seg in _PLACEHOLDER_USERS
                     or user_seg.startswith(("<", "{", "$", "%", "."))
@@ -990,6 +1162,9 @@ def _scan_hardcoded_paths(
                     if first_line is None:
                         first_line = line_no
         for m in _WIN_ALT_DRIVE_RE.finditer(line):
+            rest = m.group(2)
+            if _ESCAPE_SEQ_RE.match(rest):
+                continue
             snippet = m.group(0)
             if any(ph in snippet.lower() for ph in ("<", "{", "example", "your-")):
                 continue
@@ -1060,13 +1235,19 @@ def _check_mcp_configs(
                     val = v.strip()
                     if not val:
                         continue
-                    # Ignore env-var interpolation placeholders (`${VAR}`, `$VAR`, `<...>`, `YOUR_...`)
-                    if val.startswith(("$", "${", "<", "{", "%")) or any(
-                        h in val.lower() for h in _SECRET_PLACEHOLDER_HINTS
+                    # Ignore env/input interpolation placeholders (`${VAR}`, `Bearer ${input:tok}`, `$VAR`, `%VAR%`, `{{...}}`, `<...>`)
+                    if (
+                        val.startswith(("$", "${", "<", "{", "%"))
+                        or _PLACEHOLDER_INTERP_RE.search(val)
+                        or any(h in val.lower() for h in _SECRET_PLACEHOLDER_HINTS)
                     ):
                         continue
+                    key_upper = str(k).upper()
                     is_known_token = any(pat.search(val) for _, pat in _SECRET_PATTERNS)
-                    is_sensitive_literal = bool(_SENSITIVE_MCP_KEY_RE.search(str(k)) and len(val) >= 12)
+                    is_non_secret_key = key_upper.endswith(_NON_SECRET_KEY_SUFFIXES)
+                    is_sensitive_literal = bool(
+                        not is_non_secret_key and _SENSITIVE_MCP_KEY_RE.search(key_upper) and len(val) >= 12
+                    )
                     if is_known_token or is_sensitive_literal:
                         _emit(
                             findings,

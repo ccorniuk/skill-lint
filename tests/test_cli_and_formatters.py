@@ -70,6 +70,19 @@ class TestCLIAndFormatters(unittest.TestCase):
                 code_score = main([str(root), "--min-score", "99", "--no-color"])
             self.assertEqual(code_score, 1)
 
+    def test_action_yml_inline_python_compiles_cleanly(self) -> None:
+        import textwrap
+
+        action_path = Path(__file__).resolve().parent.parent / "action.yml"
+        text = action_path.read_text(encoding="utf-8")
+        marker_start = "<<'PYEOF'\n"
+        marker_end = "\n        PYEOF"
+        self.assertIn(marker_start, text)
+        self.assertIn(marker_end, text)
+        block = text.split(marker_start, 1)[1].split(marker_end, 1)[0]
+        py_src = textwrap.dedent(block)
+        compile(py_src, "action.yml", "exec")
+
 
 if __name__ == "__main__":
     unittest.main()

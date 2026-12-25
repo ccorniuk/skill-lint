@@ -489,6 +489,211 @@ class TestRules(unittest.TestCase):
             self.assertIn("global:", sl302[0].message)
             self.assertIn("workspace:", sl302[0].message)
 
+    def test_sl201_path_filename_and_content_translation_detection(self) -> None:
+        from skill_lint.models import SkillDoc
+        from skill_lint.rules import _check_drift_and_duplicates, _detect_content_language, _detect_locale_tag
+
+        def _make_doc(path: Path, name: str, desc: str, body: str, h: str) -> SkillDoc:
+            return SkillDoc(
+                path=path,
+                skill_dir=path.parent,
+                host="workspace",
+                raw_text=f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n",
+                has_frontmatter=True,
+                frontmatter_closed=True,
+                frontmatter={"name": name, "description": desc},
+                frontmatter_raw="",
+                body=body,
+                body_start_line=5,
+                line_count=20,
+                word_count=40,
+                est_tokens=60,
+                frontmatter_est_tokens=20,
+                content_hash=h,
+            )
+
+        # Direct locale path & filename helper checks
+        self.assertEqual(_detect_locale_tag(Path("/repo/skills-zh/demo/SKILL.md"), "demo"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/skills_ja/demo/SKILL.md"), "demo"), "ja")
+        self.assertEqual(_detect_locale_tag(Path("/repo/cn-skills/demo/SKILL.md"), "demo"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/zh_skills/demo/SKILL.md"), "demo"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/zh_CN/demo/SKILL.md"), "demo"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/chinese/demo/SKILL.md"), "demo"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/my-skill-zh/SKILL.md"), "my-skill-zh"), "zh")
+        self.assertEqual(_detect_locale_tag(Path("/repo/my-skill.ja/SKILL.md"), "my-skill.ja"), "ja")
+        self.assertEqual(_detect_locale_tag(Path("/repo/docs-es/demo/SKILL.md"), "demo"), "es")
+        self.assertEqual(_detect_locale_tag(Path("/repo/demo/SKILL.ja.md"), "demo"), "ja")
+        self.assertEqual(_detect_locale_tag(Path("/repo/demo/SKILL_zh_CN.md"), "demo"), "zh")
+
+        # Must NOT falsely match English directory/skill names
+        for english_name in ("plugin-id", "sign-in", "say-no", "edit-it", "de-dup", "es-lint", "say-hi", "get-ar"):
+            self.assertEqual(_detect_locale_tag(Path(f"/repo/skills/{english_name}/SKILL.md"), english_name), "")
+
+        # Content-only translation tests (zero locale folder name!)
+        en_desc = "Generate structured project reports and verify all output files before finishing the workflow."
+        en_body = "Use this skill when the user wants to build, check, and save project reports with clear instructions."
+        translated_samples = [
+            ("zh", "生成结构化项目报告并在完成工作流前验证所有输出文件。", "当用户需要创建、检查并保存项目报告时使用此技能，并确保所有输出文件准确无误。"),
+            ("ja", "構造化されたプロジェクトレポートを作成し、完了前にすべての出力ファイルを検証します。", "ユーザーがプロジェクトレポートの作成、確認、保存を行うときにこのスキルを使用してください。"),
+            ("ko", "구조화된 프로젝트 보고서를 생성하고 워크플로를 완료하기 전에 모든 출력 파일을 검증합니다.", "사용자가 프로젝트 보고서를 작성, 확인 및 저장하려고 할 때 이 스킬을 사용하세요."),
+            ("es", "Usa esta habilidad para crear informes del proyecto y verificar los archivos antes de terminar.", "Cuando el usuario necesita generar, buscar, mostrar y guardar los informes con instrucciones claras para todos los pasos."),
+            ("fr", "Utilisez cette compétence pour créer des rapports du projet et vérifier les fichiers avant la fin.", "Quand vous voulez utiliser cet outil pour écrire, lire, chercher et afficher les fichiers avec des étapes claires."),
+            ("de", "Verwenden Sie diese Fähigkeit, um Projektberichte zu erstellen und die Dateien vor dem Ende zu prüfen.", "Wenn der Benutzer Berichte erstellen, lesen, schreiben und speichern muss, nutzen Sie diese Anweisungen mit klaren Schritten."),
+        ]
+
+        docs = [_make_doc(Path("/repo/a/demo/SKILL.md"), "demo", en_desc, en_body, "h-en")]
+        for idx, (lang, t_desc, t_body) in enumerate(translated_samples):
+            doc = _make_doc(Path(f"/repo/b{idx}/demo/SKILL.md"), "demo", t_desc, t_body, f"h-{lang}")
+            self.assertEqual(_detect_content_language(doc), lang, f"Failed content detection for {lang}")
+            docs.append(doc)
+
+        # Path-based translations with English content still partitioned properly against English roots
+        for idx, rel in enumerate((
+            "skills-zh/demo-p/SKILL.md",
+            "zh_CN/demo-z/SKILL.md",
+            "chinese/demo-c/SKILL.md",
+            "demo-j/SKILL.ja.md",
+        )):
+            sname = Path(rel).parent.name
+            path_docs = [
+                _make_doc(Path(f"/repo/root{idx}/{sname}/SKILL.md"), sname, en_desc, en_body, f"h-en-p-{idx}"),
+                _make_doc(Path(f"/repo/loc{idx}/{rel}"), sname, en_desc, en_body, f"h-loc-{idx}"),
+            ]
+            path_findings: list = []
+            _check_drift_and_duplicates(path_docs, LintConfig(), path_findings)
+            self.assertEqual(
+                [f for f in path_findings if f.rule_id == "SL201"],
+                [],
+                f"Unexpected translation SL201 false alarm for {rel}: {path_findings}",
+            )
+
+        findings: list = []
+        _check_drift_and_duplicates(docs, LintConfig(), findings)
+        sl201 = [f for f in findings if f.rule_id == "SL201"]
+        self.assertEqual(sl201, [], f"Unexpected translation SL201 false alarms: {sl201}")
+
+        # Genuine English-vs-English drift (including en/ vs root) MUST still emit SL201
+        en_drift_docs = [
+            _make_doc(Path("/repo/en/demo/SKILL.md"), "demo", en_desc, en_body + " Extra A.", "h-en-1"),
+            _make_doc(Path("/repo/root/demo/SKILL.md"), "demo", en_desc, en_body + " Extra B.", "h-en-2"),
+        ]
+        findings_en: list = []
+        _check_drift_and_duplicates(en_drift_docs, LintConfig(), findings_en)
+        self.assertEqual(len([f for f in findings_en if f.rule_id == "SL201"]), 1)
+
+        # English skill quoting a short foreign phrase stays "en" -> still emits SL201 on drift
+        quoted_doc = _make_doc(
+            Path("/repo/other/demo/SKILL.md"),
+            "demo",
+            en_desc + " Example phrase: 'pour les fichiers avec des rapports'.",
+            en_body,
+            "h-quoted",
+        )
+        self.assertEqual(_detect_content_language(quoted_doc), "en")
+        findings_q: list = []
+        _check_drift_and_duplicates([en_drift_docs[1], quoted_doc], LintConfig(), findings_q)
+        self.assertEqual(len([f for f in findings_q if f.rule_id == "SL201"]), 1)
+
+        # `plugin-id` vs `plugin-id` drift MUST still emit SL201 (no false Indonesian match!)
+        pid_docs = [
+            _make_doc(Path("/repo/a/plugin-id/SKILL.md"), "plugin-id", en_desc, en_body + " v1", "h-pid-1"),
+            _make_doc(Path("/repo/b/plugin-id/SKILL.md"), "plugin-id", en_desc, en_body + " v2", "h-pid-2"),
+        ]
+        findings_pid: list = []
+        _check_drift_and_duplicates(pid_docs, LintConfig(), findings_pid)
+        self.assertEqual(len([f for f in findings_pid if f.rule_id == "SL201"]), 1)
+
+        # Genuine zh-vs-zh drift across folder alias `zh_CN` and `chinese` STILL emits SL201
+        zh_drift_docs = [
+            _make_doc(Path("/repo/zh_CN/demo/SKILL.md"), "demo", translated_samples[0][1], translated_samples[0][2] + " 第一版。", "h-zh-1"),
+            _make_doc(Path("/repo/chinese/demo/SKILL.md"), "demo", translated_samples[0][1], translated_samples[0][2] + " 第二版。", "h-zh-2"),
+        ]
+        findings_zh: list = []
+        _check_drift_and_duplicates(zh_drift_docs, LintConfig(), findings_zh)
+        self.assertEqual(len([f for f in findings_zh if f.rule_id == "SL201"]), 1)
+
+    def test_sl301_prefix_index_matches_exact_brute_force(self) -> None:
+        import math
+        import random
+        from collections import Counter
+        from skill_lint.models import SkillDoc
+        from skill_lint.rules import _check_competing_triggers, _extract_meaningful_terms
+
+        random.seed(123)
+        domains = ["deploy", "cloud", "docker", "kube", "react", "python", "sql", "video", "audio", "email", "slack", "notion", "github", "lint", "audit"]
+        verbs = ["automate", "build", "check", "debug", "export", "generate", "migrate", "monitor", "optimize", "validate"]
+        synth = [
+            SkillDoc(
+                path=Path(f"/fake/skills/s-{i}/SKILL.md"),
+                skill_dir=Path(f"/fake/skills/s-{i}"),
+                host="workspace",
+                raw_text="",
+                has_frontmatter=True,
+                frontmatter_closed=True,
+                frontmatter={
+                    "name": f"s-{i}",
+                    "description": (
+                        f"{random.choice(verbs)} {random.choice(domains)} "
+                        f"{random.choice(verbs)} {random.choice(domains)} "
+                        f"topic{i % 25} group{i % 15} workflow."
+                    ),
+                },
+                frontmatter_raw="",
+                body="word " * 30,
+                body_start_line=5,
+                line_count=40,
+                word_count=30,
+                est_tokens=50,
+                frontmatter_est_tokens=18,
+                content_hash=f"h-{i}",
+            )
+            for i in range(180)
+        ]
+
+        cfg = LintConfig(overlap_threshold=0.30)
+        fast_pairs = _check_competing_triggers(synth, cfg, [])
+        fast_map = {
+            tuple(sorted((p.skill_a, p.skill_b))): p.score
+            for p in fast_pairs
+        }
+
+        # Exact brute-force reference computation
+        term_lists = [_extract_meaningful_terms(s.description) for s in synth]
+        df: Counter[str] = Counter()
+        for terms in term_lists:
+            df.update(set(terms))
+        n = len(synth)
+        vecs: list[dict[str, float]] = []
+        unis: list[set[str]] = []
+        for terms in term_lists:
+            tf = Counter(terms)
+            vec: dict[str, float] = {}
+            uni: set[str] = set()
+            for t, c in tf.items():
+                idf = math.log((n + 1.0) / (df[t] + 1.0)) + 1.0
+                w = (1.0 + math.log(c)) * idf
+                if " " in t:
+                    w *= 1.15
+                else:
+                    uni.add(t)
+                vec[t] = w
+            norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+            vecs.append({t: v / norm for t, v in vec.items()})
+            unis.append(uni)
+
+        brute_map: dict[tuple[str, str], float] = {}
+        for i in range(n):
+            for j in range(i + 1, n):
+                score = sum(w * vecs[j][t] for t, w in vecs[i].items() if t in vecs[j])
+                if score >= cfg.overlap_threshold and len(unis[i] & unis[j]) >= 3:
+                    key = tuple(sorted((synth[i].display_name, synth[j].display_name)))
+                    brute_map[key] = score
+
+        self.assertGreater(len(brute_map), 50, "Synthetic corpus should produce many overlapping pairs")
+        self.assertEqual(set(fast_map.keys()), set(brute_map.keys()))
+        for key, b_score in brute_map.items():
+            self.assertAlmostEqual(fast_map[key], b_score, places=11)
+
 
 if __name__ == "__main__":
     unittest.main()

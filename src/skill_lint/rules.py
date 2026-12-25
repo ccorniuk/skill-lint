@@ -77,21 +77,206 @@ _PLUGIN_REL_REF_RE = re.compile(r"^(?:\.\./)+([^/]+)(?:/skills/([^/]+))?/(.+)$")
 _EXAMPLE_PATH_SUBSTRINGS = ("path/to/", "your-", "your_", "/example/", "example.md", "foo/", "bar/", "baz/")
 _EXAMPLE_LINE_HINT_RE = re.compile(r"\b(?:e\.g\.|for example|such as|example:)(?!\w)", re.IGNORECASE)
 
-# Locale / translation directory detection for SL201 partitioning
+# Locale / translation directory & filename detection for SL201 partitioning
 _LOCALE_CONTAINER_DIRS: set[str] = {"locales", "i18n", "translations", "lang", "l10n", "locale"}
+_LOCALE_LANG_NAMES: dict[str, str] = {
+    "chinese": "zh",
+    "mandarin": "zh",
+    "cantonese": "zh",
+    "japanese": "ja",
+    "korean": "ko",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "portuguese": "pt",
+    "russian": "ru",
+    "italian": "it",
+    "dutch": "nl",
+    "polish": "pl",
+    "vietnamese": "vi",
+    "thai": "th",
+    "arabic": "ar",
+    "hindi": "hi",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "indonesian": "id",
+    "hebrew": "he",
+    "english": "en",
+}
+_LOCALE_CODE_ALIASES: dict[str, str] = {
+    "cn": "zh",
+    "jp": "ja",
+    "kr": "ko",
+    **_LOCALE_LANG_NAMES,
+}
+_LANG_NAMES_ALT = "|".join(sorted(_LOCALE_LANG_NAMES, key=len, reverse=True))
 _LOCALE_TAG_RE = re.compile(
     r"^(?:"
-    r"zh(?:-(?:cn|tw|hans|hant|hk))?"
-    r"|en(?:-(?:us|gb))?"
-    r"|ja|ko"
-    r"|es(?:-[a-z]{2})?"
-    r"|fr(?:-[a-z]{2})?"
-    r"|de(?:-[a-z]{2})?"
-    r"|pt(?:-(?:br|pt))?"
+    r"zh(?:[-_](?:cn|tw|hans|hant|hk|sg|chs|cht))?"
+    r"|cn|jp|kr"
+    r"|en(?:[-_](?:us|gb|uk|au|ca))?"
+    r"|ja(?:[-_][a-z]{2})?"
+    r"|ko(?:[-_][a-z]{2})?"
+    r"|es(?:[-_][a-z0-9]{2,3})?"
+    r"|fr(?:[-_][a-z]{2})?"
+    r"|de(?:[-_][a-z]{2})?"
+    r"|pt(?:[-_](?:br|pt))?"
     r"|ru|it|nl|pl|vi|th|ar|hi|tr|uk|id|sv|da|fi|no|nb|nn|cs|he|ro|hu"
+    rf"|{_LANG_NAMES_ALT}"
     r")$",
     re.IGNORECASE,
 )
+# Localized filename pattern: SKILL.zh.md, SKILL_ja.md, SKILL-zh-CN.md, SKILL.chinese.md
+_LOCALIZED_SKILL_FILE_RE = re.compile(r"^skill[._-]([a-z0-9]+(?:[-_][a-z0-9]{2,4})?)\.md$", re.IGNORECASE)
+# Prefixed/suffixed directory names using ONLY unambiguous locale tokens
+# (never match English-word codes like `id`, `it`, `no`, `in`, `ar`, `hi`, or prefixes like `de-`, `es-`)
+_COMPOUND_LOCALE_ALT = (
+    r"zh[-_](?:cn|tw|hans|hant|hk|sg|chs|cht)"
+    r"|en[-_](?:us|gb|uk|au|ca)"
+    r"|pt[-_](?:br|pt)"
+    r"|es[-_](?:es|mx|la|ar|419)"
+    r"|fr[-_](?:fr|ca|be|ch)"
+    r"|de[-_](?:de|at|ch)"
+)
+_LOCALE_SUFFIX_RE = re.compile(
+    rf"[-_.]({_COMPOUND_LOCALE_ALT}|zh|ja|ko|cn|jp|kr|fr|de|es|pt|ru|{_LANG_NAMES_ALT})$",
+    re.IGNORECASE,
+)
+_LOCALE_PREFIX_RE = re.compile(
+    rf"^({_COMPOUND_LOCALE_ALT}|zh|ja|ko|cn|jp|kr|{_LANG_NAMES_ALT})[-_.]",
+    re.IGNORECASE,
+)
+
+# Non-Latin script detectors for content-level language detection (ordered specifically)
+_HIRAGANA_KATAKANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+_CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
+_HEBREW_RE = re.compile(r"[\u0590-\u05ff]")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+_THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
+
+_LATIN_WORD_RE = re.compile(r"[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF]+")
+_EN_FUNCTION_WORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "this", "that", "from", "when", "use", "using", "used",
+    "your", "you", "will", "should", "must", "can", "are", "was", "were", "have", "has",
+    "not", "but", "into", "about", "after", "before", "only", "also", "then", "than",
+    "them", "their", "there", "these", "those", "which", "where", "what", "how", "who",
+    "all", "any", "each", "more", "most", "some", "such", "here", "both", "very", "just",
+    "make", "need", "needs", "want", "file", "files", "run", "check", "create", "write",
+    "read", "skill", "user", "users", "does", "dont", "without", "through", "between",
+})
+# Distinctive Latin-script function words per language (avoiding English words like `in`, `is`, `it`, `no`, `a`, `or`, `on`, `die`, `to`, `do`)
+_LATIN_LANG_WORDS: dict[str, frozenset[str]] = {
+    "es": frozenset({
+        "el", "los", "las", "del", "una", "unos", "unas", "con", "sin", "pero", "porque",
+        "cuando", "donde", "está", "están", "puede", "pueden", "debe", "deben", "siempre",
+        "nunca", "también", "más", "este", "esta", "estos", "estas", "ese", "esa", "para",
+        "por", "como", "usar", "usando", "utiliza", "utilizar", "herramienta", "archivo",
+        "archivos", "usuario", "usuarios", "instrucciones", "habilidad", "ejecutar",
+        "verificar", "crear", "antes", "después", "sobre", "entre", "hasta", "desde",
+        "todos", "todas", "cada", "cualquier", "hacer", "buscar", "mostrar", "aquí",
+        "muy", "sólo", "cómo", "qué", "cuándo", "dónde", "código", "ejemplo", "pasos",
+        "proyecto", "informe", "informes", "guardar", "escribir", "leer", "usa", "y",
+    }),
+    "fr": frozenset({
+        "les", "des", "une", "dans", "pour", "avec", "sans", "mais", "parce", "quand",
+        "où", "est", "sont", "peut", "peuvent", "doit", "doivent", "toujours", "jamais",
+        "aussi", "plus", "cette", "ces", "cet", "aux", "sur", "sous", "entre", "avant",
+        "après", "depuis", "jusqu", "tous", "toutes", "chaque", "faire", "utiliser",
+        "utilisez", "utilisant", "compétence", "outil", "outils", "fichier", "fichiers",
+        "utilisateur", "utilisateurs", "exécuter", "vérifier", "créer", "écrire", "lire",
+        "chercher", "afficher", "très", "être", "avoir", "vous", "votre", "nous", "notre",
+        "leur", "leurs", "comment", "pourquoi", "exemple", "étapes", "projet", "rapports",
+        "cest", "dun", "dune", "et", "du", "le", "la", "ce", "qui", "que",
+    }),
+    "de": frozenset({
+        "der", "das", "und", "ist", "nicht", "ein", "eine", "einem", "einen", "einer",
+        "für", "mit", "auf", "von", "zu", "zum", "zur", "sind", "wird", "werden", "kann",
+        "können", "oder", "aber", "wenn", "dass", "diese", "dieser", "dieses", "diesen",
+        "über", "auch", "nach", "bei", "aus", "wie", "noch", "nur", "muss", "müssen",
+        "soll", "sollte", "durch", "ohne", "um", "vor", "unter", "zwischen", "dem", "den",
+        "des", "sie", "ihre", "ihren", "erstellen", "verwenden", "nutzen", "prüfen",
+        "datei", "dateien", "benutzer", "anweisung", "anweisungen", "ausführen", "bitte",
+        "fähigkeit", "beispiel", "schritte", "projekt", "bericht", "berichte", "speichern",
+        "lesen", "schreiben", "suchen", "zeigen", "immer", "niemals", "alle", "jeder",
+    }),
+    "pt": frozenset({
+        "não", "são", "você", "vocês", "uma", "umas", "uns", "dos", "das", "nos", "nas",
+        "pelo", "pela", "pelos", "pelas", "com", "sem", "mas", "quando", "onde", "está",
+        "estão", "pode", "podem", "deve", "devem", "sempre", "nunca", "também", "mais",
+        "esse", "essa", "esses", "essas", "isso", "isto", "aquilo", "muito", "apenas",
+        "ferramenta", "ferramentas", "arquivo", "arquivos", "usuário", "usuários",
+        "instruções", "habilidade", "executar", "verificar", "criar", "depois", "até",
+        "qualquer", "fazer", "adicionar", "alterar", "buscar", "mostrar", "aqui", "nada",
+        "tudo", "algo", "como", "código", "exemplo", "passos", "projeto", "relatório",
+        "relatórios", "salvar", "escrever", "ler", "use", "utilize", "este", "esta",
+        "estes", "estas", "entre", "sobre", "desde", "antes", "todos", "todas", "cada",
+    }),
+    "it": frozenset({
+        "gli", "delle", "degli", "della", "dello", "nella", "nello", "negli", "nelle",
+        "sulla", "sullo", "sugli", "sulle", "che", "chi", "con", "senza", "per", "perché",
+        "quando", "dove", "sono", "può", "possono", "deve", "devono", "sempre", "mai",
+        "anche", "più", "questo", "questa", "questi", "queste", "quello", "quella",
+        "come", "cosa", "quale", "tutti", "tutte", "ogni", "fare", "usare", "usa",
+        "utilizza", "utilizzare", "strumento", "strumenti", "file", "utente", "utenti",
+        "istruzioni", "abilità", "eseguire", "verificare", "creare", "prima", "dopo",
+        "sopra", "sotto", "tra", "fra", "fino", "molto", "solo", "qui", "esempio",
+        "passi", "progetto", "salvare", "scrivere", "leggere", "cercare", "mostrare",
+        "una", "uno", "non", "del", "dai", "dal", "dalla", "nella", "alla", "alle",
+    }),
+    "nl": frozenset({
+        "het", "een", "van", "dat", "met", "voor", "niet", "zijn", "wordt", "worden",
+        "aan", "door", "over", "onder", "tussen", "zonder", "maar", "omdat", "wanneer",
+        "waar", "hoe", "wat", "wie", "deze", "dit", "die", "ook", "nog", "wel", "al",
+        "altijd", "nooit", "alle", "elke", "ieder", "moet", "moeten", "kan", "kunnen",
+        "gebruik", "gebruiken", "gebruikt", "gebruiker", "gebruikers", "bestand",
+        "bestanden", "maken", "controleren", "uitvoeren", "schrijven", "lezen", "zoeken",
+        "tonen", "opslaan", "voorbeeld", "stappen", "instructies", "vaardigheid", "bij",
+        "uit", "naar", "tot", "vanaf", "echter", "tijdens", "volgens", "zowel", "zeer",
+    }),
+    "pl": frozenset({
+        "jest", "są", "nie", "się", "oraz", "lub", "ale", "czy", "gdy", "kiedy", "gdzie",
+        "jak", "jaki", "jaka", "jakie", "ten", "ta", "te", "tego", "tej", "tym", "tych",
+        "dla", "bez", "przez", "przed", "przy", "pod", "nad", "między", "zawsze", "nigdy",
+        "może", "można", "musi", "należy", "trzeba", "tylko", "bardzo", "wszystkie",
+        "każdy", "użyj", "używaj", "użytkownik", "użytkownika", "plik", "pliku", "pliki",
+        "utwórz", "sprawdź", "uruchom", "zapisz", "instrukcje", "przykład", "kroki",
+        "projekt", "projektu", "raport", "narzędzie", "narzędzia", "który", "która",
+        "które", "których", "ponieważ", "aby", "żeby", "jestem", "będzie", "będą",
+    }),
+    "tr": frozenset({
+        "ve", "ile", "için", "bir", "bu", "şu", "olan", "olarak", "daha", "çok", "en",
+        "gibi", "kadar", "sonra", "önce", "veya", "ya", "ama", "fakat", "ancak", "çünkü",
+        "eğer", "nasıl", "neden", "nerede", "ne", "zaman", "her", "tüm", "bazı", "hiç",
+        "kullan", "kullanarak", "kullanıcı", "kullanıcılar", "dosya", "dosyalar", "dosyası",
+        "oluştur", "kontrol", "çalıştır", "kaydet", "yaz", "oku", "ara", "göster",
+        "gerekir", "olmalı", "her zaman", "asla", "örnek", "adımlar", "talimatlar",
+        "proje", "rapor", "araç", "araçlar", "yap", "yapın", "değil", "var", "yok",
+        "üzerinde", "altında", "arasında", "kısaca", "lütfen", "işlem", "işlemi",
+    }),
+    "vi": frozenset({
+        "và", "của", "cho", "với", "trong", "này", "đó", "các", "những", "một", "được",
+        "không", "là", "có", "khi", "nếu", "để", "từ", "đến", "trên", "dưới", "giữa",
+        "trước", "sau", "nhưng", "hoặc", "vì", "nên", "như", "rất", "luôn", "chỉ",
+        "cũng", "phải", "nên", "cần", "dùng", "sử", "dụng", "tạo", "kiểm", "tra", "chạy",
+        "lưu", "viết", "đọc", "tìm", "hiển", "thị", "tệp", "người", "dùng", "hướng",
+        "dẫn", "ví", "dụ", "bước", "dự", "án", "báo", "cáo", "công", "cụ", "kỹ", "năng",
+        "theo", "qua", "bằng", "mỗi", "mọi", "tất", "cả", "đã", "đang", "sẽ", "về",
+    }),
+    "id": frozenset({
+        "dan", "yang", "untuk", "dengan", "dari", "pada", "dalam", "ini", "itu", "atau",
+        "tetapi", "namun", "karena", "jika", "bila", "ketika", "saat", "sebelum",
+        "sesudah", "setelah", "antara", "tanpa", "melalui", "tentang", "sebagai",
+        "seperti", "juga", "hanya", "sangat", "semua", "setiap", "selalu", "tidak",
+        "bukan", "dapat", "bisa", "harus", "perlu", "akan", "telah", "sudah", "gunakan",
+        "menggunakan", "pengguna", "berkas", "dokumen", "buat", "membuat", "periksa",
+        "memeriksa", "jalankan", "menjalankan", "simpan", "menyimpan", "tulis", "baca",
+        "cari", "tampilkan", "contoh", "langkah", "instruksi", "proyek", "laporan",
+        "alat", "keterampilan", "secara", "lebih", "kurang", "oleh", "terhadap", "bagi",
+    }),
+}
 
 # Negative-scope exclusion clauses stripped before competing-trigger extraction (SL301)
 _NEG_SCOPE_RE = re.compile(
@@ -563,21 +748,108 @@ def _check_misnamed_dirs(
         )
 
 
+def _normalize_locale_code(raw: str) -> str:
+    """Normalize locale tags and language names to a canonical primary code."""
+    norm = raw.strip().lower().replace("_", "-")
+    if not norm:
+        return ""
+    if norm in _LOCALE_CODE_ALIASES:
+        return _LOCALE_CODE_ALIASES[norm]
+    primary = norm.split("-", 1)[0]
+    return _LOCALE_CODE_ALIASES.get(primary, primary)
+
+
 def _detect_locale_tag(path: Path, skill_name: str = "") -> str:
-    """Return normalized locale tag if the skill lives under a translation/locale path."""
+    """Return normalized locale tag if the skill lives under a translation/locale path or filename."""
+    # 1. Localized filename (e.g. SKILL.zh.md, SKILL_ja.md, SKILL-zh-CN.md)
+    fname_match = _LOCALIZED_SKILL_FILE_RE.match(path.name)
+    if fname_match:
+        tag = fname_match.group(1)
+        if _LOCALE_TAG_RE.match(tag):
+            return _normalize_locale_code(tag)
+
     parts = [p.lower() for p in path.parts[:-1]]  # exclude filename (SKILL.md)
     name_low = skill_name.lower()
+
+    # 2. Locale container directories (locales/, i18n/, translations/, lang/, l10n/, locale/)
     for idx, part in enumerate(parts):
         if part in _LOCALE_CONTAINER_DIRS:
             if idx + 1 < len(parts) and parts[idx + 1] != name_low and _LOCALE_TAG_RE.match(parts[idx + 1]):
-                return parts[idx + 1]
+                return _normalize_locale_code(parts[idx + 1])
             return part
+
+    # 3. Standalone locale directory segment (skip if equal to skill_name itself)
     for part in reversed(parts):
         if part == name_low:
             continue
         if _LOCALE_TAG_RE.match(part):
-            return part
+            return _normalize_locale_code(part)
+
+    # 4. Prefixed/suffixed unambiguous locale directory names (e.g. skills-zh, cn-skills, my-skill.ja)
+    for part in reversed(parts):
+        suf_m = _LOCALE_SUFFIX_RE.search(part)
+        if suf_m:
+            return _normalize_locale_code(suf_m.group(1))
+        pre_m = _LOCALE_PREFIX_RE.search(part)
+        if pre_m:
+            return _normalize_locale_code(pre_m.group(1))
+
     return ""
+
+
+def _detect_content_language(skill: SkillDoc) -> str:
+    """Detect non-English language from skill description + leading body text."""
+    text = f"{skill.description}\n{skill.body[:3000]}"
+    if not text.strip():
+        return "en"
+
+    # Fast-path non-Latin scripts only when non-ASCII characters exist
+    if not text.isascii():
+        if len(_HIRAGANA_KATAKANA_RE.findall(text)) >= 5:
+            return "ja"
+        if len(_HANGUL_RE.findall(text)) >= 5:
+            return "ko"
+        if len(_CJK_IDEOGRAPH_RE.findall(text)) >= 8:
+            return "zh"
+        if len(_CYRILLIC_RE.findall(text)) >= 10:
+            return "ru"
+        if len(_ARABIC_RE.findall(text)) >= 10:
+            return "ar"
+        if len(_HEBREW_RE.findall(text)) >= 10:
+            return "he"
+        if len(_DEVANAGARI_RE.findall(text)) >= 10:
+            return "hi"
+        if len(_THAI_RE.findall(text)) >= 10:
+            return "th"
+
+    # Latin-script function-word scoring vs English
+    tokens = _LATIN_WORD_RE.findall(text.lower())
+    if not tokens:
+        return "en"
+
+    en_hits = 0
+    for tok in tokens:
+        if tok in _EN_FUNCTION_WORDS:
+            en_hits += 1
+
+    best_lang = ""
+    best_hits = 0
+    second_hits = 0
+    for lang, word_set in _LATIN_LANG_WORDS.items():
+        hits = 0
+        for tok in tokens:
+            if tok in word_set:
+                hits += 1
+        if hits > best_hits:
+            second_hits = best_hits
+            best_hits = hits
+            best_lang = lang
+        elif hits > second_hits:
+            second_hits = hits
+
+    if best_hits >= 4 and best_hits > en_hits and best_hits >= 2 * second_hits:
+        return best_lang
+    return "en"
 
 
 def _check_drift_and_duplicates(
@@ -587,8 +859,13 @@ def _check_drift_and_duplicates(
 ) -> list[DriftGroup]:
     by_name: dict[tuple[str, str], list[SkillDoc]] = defaultdict(list)
     for skill in skills:
-        locale_tag = _detect_locale_tag(skill.path, skill.display_name)
-        key = (skill.display_name.lower(), locale_tag)
+        disp = skill.display_name
+        locale_tag = _detect_locale_tag(skill.path, disp)
+        if not locale_tag:
+            locale_tag = _detect_content_language(skill)
+        if not locale_tag or locale_tag == "en" or locale_tag.startswith("en-"):
+            locale_tag = "en"
+        key = (disp.lower(), locale_tag)
         by_name[key].append(skill)
 
     groups: list[DriftGroup] = []
@@ -600,6 +877,7 @@ def _check_drift_and_duplicates(
         unique_hashes = {e.content_hash for e in entries}
         drifted = len(unique_hashes) > 1
 
+        disp_name = entries[0].display_name
         diff_preview = ""
         if drifted:
             first = entries[0]
@@ -631,11 +909,11 @@ def _check_drift_and_duplicates(
                     rule_id="SL201",
                     severity="error",
                     message=(
-                        f"Skill '{entries[0].display_name}' exists in {len(entries)} places and HAS DRIFTED "
+                        f"Skill '{disp_name}' exists in {len(entries)} places and HAS DRIFTED "
                         f"(+{added}/-{removed} lines between differing copies): {locs}"
                     ),
                     path=entries[0].path,
-                    skill_name=entries[0].display_name,
+                    skill_name=disp_name,
                     host=",".join(sorted({e.host for e in entries})),
                     suggestion="Pick one canonical home (e.g. `.agents/skills/<name>`), reconcile differences, and remove or symlink stale copies.",
                     decision_hint="One home",
@@ -650,9 +928,9 @@ def _check_drift_and_duplicates(
                 Finding(
                     rule_id="SL202",
                     severity="warning",
-                    message=f"Skill '{entries[0].display_name}' is duplicated identically in {len(entries)} locations: {locs}",
+                    message=f"Skill '{disp_name}' is duplicated identically in {len(entries)} locations: {locs}",
                     path=entries[0].path,
-                    skill_name=entries[0].display_name,
+                    skill_name=disp_name,
                     host=",".join(sorted({e.host for e in entries})),
                     suggestion="Consolidate to one authoritative copy (or symlink) so edits do not drift across hosts.",
                     decision_hint="One home",
@@ -662,7 +940,7 @@ def _check_drift_and_duplicates(
 
         groups.append(
             DriftGroup(
-                skill_name=entries[0].display_name,
+                skill_name=disp_name,
                 entries=entries,
                 drifted=drifted,
                 diff_preview=diff_preview,
@@ -698,121 +976,183 @@ def _check_competing_triggers(
     # Deduplicate identical copies before IDF calculation to prevent duplicate IDF skew
     seen_sigs: set[tuple[str, str]] = set()
     eligible: list[SkillDoc] = []
+    display_names: list[str] = []
+    name_lows: list[str] = []
     for s in skills:
         if len(s.description) < config.min_description_chars:
             continue
-        sig = (s.display_name.lower(), s.content_hash)
+        disp = s.display_name
+        dlow = disp.lower()
+        sig = (dlow, s.content_hash)
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
         eligible.append(s)
+        display_names.append(disp)
+        name_lows.append(dlow)
     if len(eligible) < 2:
         return []
 
     term_lists: list[list[str]] = [_extract_meaningful_terms(s.description) for s in eligible]
     doc_freq: Counter[str] = Counter()
     for terms in term_lists:
-        for unique_t in set(terms):
-            doc_freq[unique_t] += 1
+        doc_freq.update(set(terms))
 
+    if not doc_freq:
+        return []
+
+    # Map every term to compact integer IDs sorted by ascending df (rarest first)
+    sorted_terms = sorted(doc_freq.items(), key=lambda kv: (kv[1], kv[0]))
+    term_to_id: dict[str, int] = {t: tid for tid, (t, _) in enumerate(sorted_terms)}
+    id_to_term: list[str] = [t for t, _ in sorted_terms]
+    is_unigram: list[bool] = [" " not in t for t in id_to_term]
+    vocab_size = len(sorted_terms)
     n_docs = len(eligible)
-    vectors: list[dict[str, float]] = []
-    norms: list[float] = []
-    unigrams: list[tuple[str, ...]] = []
-    name_lows: list[str] = [s.display_name.lower() for s in eligible]
 
-    for terms in term_lists:
-        tf = Counter(terms)
-        vec: dict[str, float] = {}
-        uni: list[str] = []
-        for t, count in tf.items():
-            # Smooth IDF so common domain terms are down-weighted while distinct triggers stand out
-            idf = math.log((n_docs + 1.0) / (doc_freq[t] + 1.0)) + 1.0
-            weight = (1.0 + math.log(count)) * idf
-            # Slight boost for bigrams
-            if " " in t:
-                weight *= 1.15
-            else:
-                uni.append(t)
-            vec[t] = weight
-        norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
-        inv_norm = 1.0 / norm
-        for t in vec:
-            vec[t] *= inv_norm
-        vectors.append(vec)
-        norms.append(1.0)
-        unigrams.append(tuple(uni))
-
-    # Inverted index over unigrams (query already-indexed j < i to avoid O(N^2) pair scans).
-    # On large corpora (>= 50 skills), skip ultra-common boilerplate unigrams (>15% doc freq)
-    # when generating candidates, while still verifying full cosine & >= 3 shared unigrams.
-    max_df = n_docs if n_docs < 50 else max(30, int(n_docs * 0.15))
-    min_cand = 3 if n_docs < 50 else 2
-    index_unigrams: list[tuple[str, ...]] = [
-        tuple(t for t in u if doc_freq[t] <= max_df) for u in unigrams
+    # Precompute smooth IDF (and 1.15 bigram boost) per integer term ID
+    idf_by_id: list[float] = [
+        (math.log((n_docs + 1.0) / (df + 1.0)) + 1.0) * (1.0 if is_unigram[tid] else 1.15)
+        for tid, (_, df) in enumerate(sorted_terms)
     ]
 
-    postings: dict[str, list[int]] = defaultdict(list)
-    best_by_name_pair: dict[tuple[str, str], OverlapPair] = {}
+    max_term_weight: list[float] = [0.0] * vocab_size
+    doc_sorted: list[list[tuple[int, float]]] = []
+    vec_dicts: list[dict[int, float]] = []
+    unigram_ids: list[tuple[int, ...]] = []
+    sqrt = math.sqrt
+    log = math.log
+
+    for terms in term_lists:
+        if not terms:
+            doc_sorted.append([])
+            vec_dicts.append({})
+            unigram_ids.append(())
+            continue
+        tf_ids: dict[int, int] = {}
+        for t in terms:
+            tid = term_to_id[t]
+            tf_ids[tid] = tf_ids.get(tid, 0) + 1
+        raw_items: list[tuple[int, float]] = []
+        sq_sum = 0.0
+        for tid, count in tf_ids.items():
+            w = (1.0 + log(count)) * idf_by_id[tid]
+            raw_items.append((tid, w))
+            sq_sum += w * w
+        inv_norm = 1.0 / (sqrt(sq_sum) or 1.0)
+        items: list[tuple[int, float]] = []
+        uni: list[int] = []
+        for tid, raw_w in raw_items:
+            w = raw_w * inv_norm
+            if w > max_term_weight[tid]:
+                max_term_weight[tid] = w
+            items.append((tid, w))
+            if is_unigram[tid]:
+                uni.append(tid)
+        items.sort()  # ascending tid -> rarest terms first
+        doc_sorted.append(items)
+        vec_dicts.append(dict(items))
+        unigram_ids.append(tuple(uni))
+
+    # Exact All-Pairs Prefix-Index Pruning (Bayardo et al.) with integer term IDs.
+    # Each doc j indexes its rarest prefix `items[:suffix_start]` such that the
+    # remaining high-df suffix `items[suffix_start:]` has an exact upper bound
+    # min(sum(w * max_term_weight[tid]), ||suffix||_2) < threshold.
+    # Probing ALL terms of doc i against the rare-prefix postings guarantees 0 missed pairs.
     threshold = config.overlap_threshold
+    postings: list[list[tuple[int, float]]] = [[] for _ in range(vocab_size)]
+    suffix_vecs: list[tuple[tuple[int, float], ...]] = []
+    suffix_ubs: list[float] = []
+    best_by_name_pair: dict[tuple[str, str], OverlapPair] = {}
 
     for i in range(n_docs):
-        va = vectors[i]
-        if not va:
+        items_i = doc_sorted[i]
+        if not items_i:
+            suffix_vecs.append(())
+            suffix_ubs.append(0.0)
             continue
-        idx_uni_i = index_unigrams[i]
-        shared_counts: dict[int, int] = {}
-        for t in idx_uni_i:
-            plist = postings.get(t)
+
+        # Probe all terms of doc i against already-indexed rare prefixes (j < i)
+        acc: dict[int, float] = {}
+        for tid, wi in items_i:
+            plist = postings[tid]
             if not plist:
                 continue
-            for j in plist:
-                shared_counts[j] = shared_counts.get(j, 0) + 1
+            for j, wj in plist:
+                prev_acc = acc.get(j)
+                if prev_acc is None:
+                    acc[j] = wi * wj
+                else:
+                    acc[j] = prev_acc + wi * wj
 
-        if shared_counts:
+        if acc:
+            va = vec_dicts[i]
             name_a = name_lows[i]
-            sa = eligible[i]
-            uni_i = unigrams[i]
-            for j, cnt in shared_counts.items():
-                if cnt < min_cand:
+            uni_i = unigram_ids[i]
+            len_uni_i = len(uni_i)
+            for j, acc_val in acc.items():
+                if acc_val + suffix_ubs[j] < threshold:
                     continue
                 name_b = name_lows[j]
                 if name_a == name_b:
                     continue
-                vb = vectors[j]
-                # Iterate over the smaller dict for fast pre-normalized dot product
-                if len(va) <= len(vb):
-                    score = sum(w * vb[k] for k, w in va.items() if k in vb)
-                else:
-                    score = sum(va[k] * w for k, w in vb.items() if k in va)
+                score = acc_val
+                for stid, sw in suffix_vecs[j]:
+                    iw = va.get(stid)
+                    if iw is not None:
+                        score += iw * sw
                 if score < threshold:
                     continue
-
-                shared_unigrams = sorted(k for k in uni_i if k in vb)
-                if len(shared_unigrams) < 3:
-                    continue
                 pair_key = (name_a, name_b) if name_a < name_b else (name_b, name_a)
-                top_terms = sorted(
-                    shared_unigrams,
-                    key=lambda k: -(va[k] + vb[k]),
-                )[:8]
+                prev = best_by_name_pair.get(pair_key)
+                if prev is not None and score <= prev.score:
+                    continue
+                uni_j = unigram_ids[j]
+                vb = vec_dicts[j]
+                if len_uni_i <= len(uni_j):
+                    shared_uni = [tid for tid in uni_i if tid in vb]
+                else:
+                    shared_uni = [tid for tid in uni_j if tid in va]
+                if len(shared_uni) < 3:
+                    continue
+                shared_uni.sort(key=lambda tid: -(va[tid] + vb[tid]))
+                top_terms = [id_to_term[tid] for tid in shared_uni[:8]]
+                sa = eligible[i]
                 sb = eligible[j]
-                candidate = OverlapPair(
-                    skill_a=sb.display_name,
+                best_by_name_pair[pair_key] = OverlapPair(
+                    skill_a=display_names[j],
                     host_a=sb.host,
                     path_a=sb.path,
-                    skill_b=sa.display_name,
+                    skill_b=display_names[i],
                     host_b=sa.host,
                     path_b=sa.path,
                     score=score,
                     shared_terms=top_terms,
                 )
-                prev = best_by_name_pair.get(pair_key)
-                if prev is None or candidate.score > prev.score:
-                    best_by_name_pair[pair_key] = candidate
 
-        for t in idx_uni_i:
-            postings[t].append(i)
+        # Compute minimal rare prefix of doc i whose unindexed high-df suffix bound < threshold
+        rem_max = 0.0
+        rem_sq = 0.0
+        rem_ub = 0.0
+        suffix_start = len(items_i)
+        for k in range(len(items_i) - 1, -1, -1):
+            tid, w = items_i[k]
+            cand_max = rem_max + w * max_term_weight[tid]
+            cand_sq = rem_sq + w * w
+            cand_l2 = sqrt(cand_sq)
+            cand_ub = cand_max if cand_max <= cand_l2 else cand_l2
+            if cand_ub < threshold:
+                rem_max = cand_max
+                rem_sq = cand_sq
+                rem_ub = cand_ub
+                suffix_start = k
+            else:
+                break
+
+        for k in range(suffix_start):
+            tid, w = items_i[k]
+            postings[tid].append((i, w))
+        suffix_vecs.append(tuple(items_i[suffix_start:]))
+        suffix_ubs.append(rem_ub)
 
     overlaps = sorted(best_by_name_pair.values(), key=lambda o: (-o.score, o.skill_a, o.skill_b))
 
@@ -956,9 +1296,10 @@ def _build_skills_dir_index(skills: list[SkillDoc]) -> dict[str, list[Path]]:
     """Index all discovered skill directories (apparent and resolved) by name and folder name."""
     index: dict[str, list[Path]] = defaultdict(list)
     for s in skills:
+        resolved_dir = s.resolved_path.parent if s.resolved_path is not None else s.path.resolve().parent
         keys = {s.display_name.lower(), s.skill_dir.name.lower(), s.path.parent.name.lower()}
         candidate_dirs: list[Path] = []
-        for d in (s.skill_dir, s.path.parent, s.path.resolve().parent):
+        for d in (s.skill_dir, s.path.parent, resolved_dir):
             if d not in candidate_dirs:
                 candidate_dirs.append(d)
         for key in keys:
@@ -973,7 +1314,8 @@ def _build_skills_dir_index(skills: list[SkillDoc]) -> dict[str, list[Path]]:
 
 def _target_exists_for_skill(skill: SkillDoc, clean_rel: str) -> bool:
     """Check whether clean_rel exists relative to apparent or resolved skill directory."""
-    for base in (skill.skill_dir, skill.path.parent, skill.path.resolve().parent):
+    resolved_dir = skill.resolved_path.parent if skill.resolved_path is not None else skill.path.resolve().parent
+    for base in (skill.skill_dir, skill.path.parent, resolved_dir):
         if (base / clean_rel).exists():
             return True
     return False
@@ -1027,10 +1369,15 @@ def _check_portability_and_safety(
                 owner_match = _SIBLING_OWNER_RE.search(prefix_text)
                 if owner_match:
                     sibling_name = owner_match.group(1)
+                    resolved_parent_dir = (
+                        skill.resolved_path.parent.parent
+                        if skill.resolved_path is not None
+                        else skill.path.resolve().parent.parent
+                    )
                     if (
                         (skill.skill_dir.parent / sibling_name / clean_rel).exists()
                         or (skill.path.parent.parent / sibling_name / clean_rel).exists()
-                        or (skill.path.resolve().parent.parent / sibling_name / clean_rel).exists()
+                        or (resolved_parent_dir / sibling_name / clean_rel).exists()
                         or _target_exists_in_indexed_skills(sibling_name, clean_rel, skills_by_name)
                     ):
                         continue

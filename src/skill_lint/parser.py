@@ -614,6 +614,7 @@ def parse_skill_file(
     *,
     is_system: bool = False,
     actual_filename: str | None = None,
+    resolved_path: Path | None = None,
 ) -> SkillDoc:
     """Read and parse a SKILL.md file into a SkillDoc."""
     raw_text = path.read_text(encoding="utf-8", errors="replace")
@@ -627,10 +628,11 @@ def parse_skill_file(
     est_tokens = estimate_tokens(body)
     fm_meta_str = f"{fm_dict.get('name', '')} {fm_dict.get('description', '')}".strip()
     fm_tokens = estimate_tokens(fm_meta_str) if fm_meta_str else estimate_tokens(fm_raw)
+    res_path = resolved_path if resolved_path is not None else path.resolve()
 
     return SkillDoc(
         path=path,
-        skill_dir=path.resolve().parent,
+        skill_dir=res_path.parent,
         host=host,
         raw_text=norm,
         has_frontmatter=has_fm,
@@ -647,6 +649,7 @@ def parse_skill_file(
         is_system=is_system,
         actual_filename=actual_filename or path.name,
         yaml_errors=yaml_errors,
+        resolved_path=res_path,
     )
 
 

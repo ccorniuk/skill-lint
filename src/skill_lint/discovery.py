@@ -210,14 +210,18 @@ def _scan_skills_tree(
 
     found_skill_dirs: set[Path] = set()
     visited_dirs: set[Path] = set()
+    resolved_dirs: dict[Path, Path] = {}
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         current = Path(dirpath)
-        try:
-            current_resolved = current.resolve()
-        except OSError:
-            dirnames[:] = []
-            continue
+        current_resolved = resolved_dirs.get(current)
+        if current_resolved is None:
+            try:
+                current_resolved = current.resolve()
+            except OSError:
+                dirnames[:] = []
+                continue
+            resolved_dirs[current] = current_resolved
 
         # Cycle guard for symlinked directories
         if current_resolved in visited_dirs:
@@ -239,6 +243,7 @@ def _scan_skills_tree(
                 child_resolved = child_path.resolve()
             except OSError:
                 continue
+            resolved_dirs[child_path] = child_resolved
             if child_resolved in visited_dirs:
                 continue
             pruned.append(d)
@@ -268,11 +273,20 @@ def _scan_skills_tree(
                 host,
                 is_system=is_system,
                 actual_filename=fname,
+                resolved_path=resolved,
             )
             result.skills.append(doc)
 
     if not check_misnamed_children:
         return
+
+    # Precompute all ancestor directories of discovered skill dirs once (O(1) lookup)
+    found_ancestors: set[Path] = set()
+    for sdir in found_skill_dirs:
+        for anc in sdir.parents:
+            if anc in found_ancestors:
+                break
+            found_ancestors.add(anc)
 
     # Check direct child directories of `root` (and `root/synced/<workspace>/`) for missing/misnamed SKILL.md
     check_parents = [root]
@@ -299,18 +313,18 @@ def _scan_skills_tree(
             if config.is_ignored_path(child):
                 continue
 
-            try:
-                child_resolved = child.resolve()
-            except OSError:
-                continue
+            child_resolved = resolved_dirs.get(child)
+            if child_resolved is None:
+                try:
+                    child_resolved = child.resolve()
+                except OSError:
+                    continue
+                resolved_dirs[child] = child_resolved
             if child in found_skill_dirs or child_resolved in found_skill_dirs:
                 continue
 
             # Skip if this child directory contains nested skills underneath it
-            has_nested_skill = any(
-                child_resolved in sdir.parents or child in sdir.parents for sdir in found_skill_dirs
-            )
-            if has_nested_skill:
+            if child_resolved in found_ancestors or child in found_ancestors:
                 continue
 
             # Inspect entries inside this directory (following symlinks for valid SKILL.md)
@@ -405,6 +419,7 @@ def discover(
                             host,
                             is_system=is_system,
                             actual_filename=actual_name,
+                            resolved_path=resolved,
                         )
                     )
             elif _is_mcp_config_filename(actual_name):
@@ -484,7 +499,8 @@ def discover(
         if not has_direct_skill_md and not found_known_subdir and not is_explicit_skills_root:
             target_resolved = target.resolve()
             if not any(
-                target_resolved in s.skill_dir.resolve().parents or s.skill_dir.resolve() == target_resolved
+                target_resolved in (s.resolved_path.parent if s.resolved_path is not None else s.skill_dir.resolve()).parents
+                or (s.resolved_path.parent if s.resolved_path is not None else s.skill_dir.resolve()) == target_resolved
                 for s in result.skills
             ):
                 try:

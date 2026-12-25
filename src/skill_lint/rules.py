@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable
@@ -140,7 +141,12 @@ _LOCALE_STANDALONE_TAG_RE = re.compile(
     r"|fr(?:[-_](?:fr|ca|be|ch))?"
     r"|de(?:[-_](?:de|at|ch))?"
     r"|pt(?:[-_](?:br|pt))?"
-    r"|ru|nl|pl|vi|th|tr|uk|sv|da|fi|nb|nn|cs|he|hu"
+    r"|ru(?:[-_]ru)?"
+    r"|nl(?:[-_](?:nl|be))?"
+    r"|pl(?:[-_]pl)?"
+    r"|uk(?:[-_]ua)?"
+    r"|sv(?:[-_]se)?"
+    r"|vi|th|tr|da|fi|nb|nn|cs|he|hu"
     r")$",
     re.IGNORECASE,
 )
@@ -166,7 +172,7 @@ _LOCALE_PREFIX_RE = re.compile(
 )
 
 # Non-Latin script detectors for content-level language detection (ordered specifically)
-_HIRAGANA_KATAKANA_RE = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff]")
+_HIRAGANA_KATAKANA_RE = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
@@ -783,11 +789,20 @@ def _relative_skill_path(path: Path, scan_root: Path | None) -> Path:
     """Return path relative to scan_root when available so outer dirs never contaminate."""
     if scan_root is None:
         return path
+    root_name_low = scan_root.name.lower()
+    if root_name_low and (
+        _LOCALE_TAG_RE.fullmatch(root_name_low) or root_name_low in _LOCALE_CONTAINER_DIRS
+    ):
+        base = scan_root.parent
+        if base.name.lower() in _LOCALE_CONTAINER_DIRS:
+            base = base.parent
+    else:
+        base = scan_root
     try:
-        return path.relative_to(scan_root)
+        return path.relative_to(base)
     except ValueError:
         try:
-            return path.resolve().relative_to(scan_root.resolve())
+            return path.resolve().relative_to(base.resolve())
         except (ValueError, OSError):
             return path
 
@@ -864,7 +879,7 @@ def _analyze_content_language(skill: SkillDoc) -> tuple[str, int, bool, frozense
             if _UKRAINIAN_CHAR_RE.search(text):
                 return "uk", 10, True, frozenset()
             return "ru", 10, True, frozenset()
-        if sum(1 for ch in _ARABIC_RE.findall(text) if ch.isalpha()) >= 10:
+        if sum(1 for ch in _ARABIC_RE.findall(text) if unicodedata.category(ch) == "Lo") >= 10:
             return "ar", 10, True, frozenset()
         if len(_HEBREW_RE.findall(text)) >= 10:
             return "he", 10, True, frozenset()
@@ -937,16 +952,18 @@ def _check_drift_and_duplicates(
             untagged_by_name[dlow].append(skill)
 
     # For path-untagged groups, only split a copy out of "en" when it is a genuine translation:
-    # non-Latin script OR (Latin-script foreign lang with hits >= 6 AND Jaccard < 0.15 vs every "en" copy).
+    # non-Latin script OR (Latin-script foreign lang with hits >= 5 AND Jaccard < 0.15 vs every "en" copy).
     for dlow, bucket in untagged_by_name.items():
         analyzed = [(skill, *_analyze_content_language(skill)) for skill in bucket]
-        en_token_sets = [toks for _, lang, _, _, toks in analyzed if lang == "en"]
+        en_token_sets = [
+            _analyze_content_language(s)[3] for s in by_name.get((dlow, "en"), [])
+        ] + [toks for _, lang, _, _, toks in analyzed if lang == "en"]
         for skill, lang, hits, is_non_latin, toks in analyzed:
             if lang != "en":
                 if is_non_latin or lang in _NON_LATIN_LANGS:
                     by_name[(dlow, lang)].append(skill)
                     continue
-                if hits >= 6 and (
+                if hits >= 5 and (
                     not en_token_sets
                     or max(_token_jaccard(toks, en_toks) for en_toks in en_token_sets) < 0.15
                 ):

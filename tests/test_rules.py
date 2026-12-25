@@ -1060,6 +1060,134 @@ class TestRules(unittest.TestCase):
         pairs_miss = _check_competing_triggers([s1, s2], LintConfig(overlap_threshold=exact_score + 1e-6), [])
         self.assertEqual(pairs_miss, [])
 
+    def test_round2_locale_root_single_file_and_regional_tags(self) -> None:
+        from skill_lint.rules import _LOCALE_STANDALONE_TAG_RE, _detect_locale_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            es_skill = _write(
+                base / "skills" / "es" / "foo" / "SKILL.md",
+                "---\nname: foo\ndescription: Spanish-located copy with English text for root test.\n---\n" + _body(35) + "ES copy.\n",
+            )
+            en_skill = _write(
+                base / "skills" / "en" / "foo" / "SKILL.md",
+                "---\nname: foo\ndescription: English-located copy for root test.\n---\n" + _body(35) + "EN copy.\n",
+            )
+            nested_fr = _write(
+                base / "skills" / "locales" / "french" / "bar" / "SKILL.md",
+                "---\nname: bar\ndescription: Nested french container single-file test.\n---\n" + _body(35),
+            )
+
+            # Scanning locale dir directly preserves `es/`
+            cfg = LintConfig()
+            disc_dirs = discover([base / "skills" / "es", base / "skills" / "en"], scan_all=False, config=cfg)
+            tags_dirs = {s.path: _detect_locale_tag(s.path, s.display_name, scan_root=s.scan_root) for s in disc_dirs.skills}
+            self.assertEqual(tags_dirs[es_skill], "es")
+            self.assertEqual(tags_dirs[en_skill], "en")
+            rep_dirs = run_lint(disc_dirs, cfg)
+            self.assertEqual([f for f in rep_dirs.findings if f.rule_id == "SL201"], [])
+
+            # Single-file targets keep parent locale dir (and outer container for full names) visible
+            disc_files = discover([es_skill, nested_fr], scan_all=False, config=cfg)
+            tags_files = {s.path: _detect_locale_tag(s.path, s.display_name, scan_root=s.scan_root) for s in disc_files.skills}
+            self.assertEqual(tags_files[es_skill], "es")
+            self.assertEqual(tags_files[nested_fr], "fr")
+
+        # Explicit regional tags recognized and normalized
+        for folder, expected in (
+            ("ru-RU", "ru"),
+            ("ru_ru", "ru"),
+            ("nl-NL", "nl"),
+            ("nl_BE", "nl"),
+            ("pl-PL", "pl"),
+            ("uk_UA", "uk"),
+            ("sv-SE", "sv"),
+        ):
+            self.assertEqual(
+                _detect_locale_tag(Path(f"/repo/skills/{folder}/demo/SKILL.md"), "demo"),
+                expected,
+                f"Expected regional tag {folder} -> {expected}",
+            )
+
+        # Arbitrary suffixes must still be rejected by _LOCALE_STANDALONE_TAG_RE (and non-prefix dirs by _detect_locale_tag)
+        for non_locale in ("ko-fi", "ru-custom", "nl-dev", "pl-test", "uk-gb", "sv-us"):
+            self.assertIsNone(
+                _LOCALE_STANDALONE_TAG_RE.fullmatch(non_locale),
+                f"Unexpected standalone locale regex match for {non_locale}",
+            )
+        for non_locale in ("ru-custom", "nl-dev", "pl-test", "uk-gb", "sv-us"):
+            self.assertEqual(
+                _detect_locale_tag(Path(f"/repo/skills/{non_locale}/demo/SKILL.md"), "demo"),
+                "",
+                f"Unexpected locale match for {non_locale}",
+            )
+        self.assertEqual(_detect_locale_tag(Path("/repo/skills/ko-fi/SKILL.md"), "demo"), "")
+
+    def test_round2_jaccard_path_tagged_en_threshold_kashida_and_choonpu(self) -> None:
+        from skill_lint.models import SkillDoc
+        from skill_lint.rules import _check_drift_and_duplicates, _detect_content_language
+
+        def _doc(path: Path, desc: str, body: str, h: str) -> SkillDoc:
+            return SkillDoc(
+                path=path,
+                skill_dir=path.parent,
+                host="workspace",
+                raw_text=f"{desc}\n{body}",
+                has_frontmatter=True,
+                frontmatter_closed=True,
+                frontmatter={"name": "demo", "description": desc},
+                frontmatter_raw="",
+                body=body,
+                body_start_line=5,
+                line_count=20,
+                word_count=30,
+                est_tokens=50,
+                frontmatter_est_tokens=15,
+                content_hash=h,
+            )
+
+        # Japanese prolonged sound mark U+30FC counts; middle dot U+30FB still excluded
+        self.assertEqual(_detect_content_language(_doc(Path("/a/demo/SKILL.md"), "Term", "データコー", "j1")), "ja")
+        self.assertEqual(_detect_content_language(_doc(Path("/a/demo/SKILL.md"), "Dots", "ア・イ・ウ・エ", "j2")), "en")
+
+        # Arabic tatweel/kashida U+0640 (Lm) must NOT trigger "ar"
+        self.assertEqual(_detect_content_language(_doc(Path("/a/demo/SKILL.md"), "Sep", "\u0640" * 12, "a1")), "en")
+
+        # 5-hit clean Spanish translation splits out from untagged English (hits >= 5)
+        en_untagged = _doc(
+            Path("/root/demo/SKILL.md"),
+            "Generate structured project reports and verify all output files.",
+            "Use this skill when the user wants to build, check, and save project reports.",
+            "en-u",
+        )
+        es_five_hits = _doc(
+            Path("/other/demo/SKILL.md"),
+            "Crear proyecto, guardar informe, verificar.",
+            "alpha beta gamma delta",
+            "es-5",
+        )
+        self.assertEqual(_detect_content_language(es_five_hits), "es")
+        f_es: list = []
+        _check_drift_and_duplicates([en_untagged, es_five_hits], LintConfig(), f_es)
+        self.assertEqual([f for f in f_es if f.rule_id == "SL201"], [])
+
+        # Path-tagged en/ copy seeds en_token_sets so high-Jaccard untagged draft stays in "en" -> SL201
+        en_path_tagged = _doc(
+            Path("/repo/en/demo/SKILL.md"),
+            "alpha beta gamma delta epsilon",
+            "the and for with use",
+            "en-pt",
+        )
+        de_high_jaccard = _doc(
+            Path("/repo/other/demo/SKILL.md"),
+            "alpha beta gamma delta epsilon",
+            "der das und ist nicht ein",
+            "de-hi",
+        )
+        f_jac: list = []
+        _check_drift_and_duplicates([en_path_tagged, de_high_jaccard], LintConfig(), f_jac)
+        self.assertEqual(len([f for f in f_jac if f.rule_id == "SL201"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

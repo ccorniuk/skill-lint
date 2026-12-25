@@ -421,7 +421,7 @@ def discover(
                             is_system=is_system,
                             actual_filename=actual_name,
                             resolved_path=resolved,
-                            scan_root=target.parent,
+                            scan_root=None if target.parent.parent == target.parent else target.parent.parent,
                         )
                     )
             elif _is_mcp_config_filename(actual_name):
